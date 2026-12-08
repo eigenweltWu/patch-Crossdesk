@@ -26,6 +26,72 @@ index 15ea38e1e1dc836645c5b465ff295e64daaf372e..f500fd22ede288702c029085a64e0c95
          else if (a == "--log-dir" && command == "agent")
            options.log_directory = value;
          else if (a == "--fps" && command == "view") {
+diff --git a/apps/desktop/scripts/windows/nsis_script.nsi b/apps/desktop/scripts/windows/nsis_script.nsi
+index c53dce5069c28ed47cd8b511ca7aeeabd78ea5ae..b8d4f2617b6be6412174d742d3936736bd25938a 100644
+--- a/apps/desktop/scripts/windows/nsis_script.nsi
++++ b/apps/desktop/scripts/windows/nsis_script.nsi
+@@ -258,6 +258,15 @@ uninstallApp:
+             SetErrorLevel 1
+             Quit
+         ${EndIf}
++        ; The unattended preference is local data too. Remove it only after
++        ; the user explicitly confirmed the purge; ordinary uninstall keeps
++        ; both the shared identity and an explicit disabled choice for a
++        ; later reinstall.
++        ${If} ${RunningX64}
++            SetRegView 64
++        ${EndIf}
++        DeleteRegKey HKLM "Software\CrossDesk\Unattended"
++        SetRegView 32
+     ${EndIf}
+     Call un.RemoveUsbmmiddDriver
+ 
+@@ -374,19 +383,15 @@ missing_service_binary:
+ FunctionEnd
+ 
+ Function un.UnregisterInstalledService
+-    ; Also disarm unattended startup when removal must fall back to sc.exe.
+-    ${If} ${RunningX64}
+-        SetRegView 64
+-    ${EndIf}
+-    DeleteRegKey HKLM "Software\CrossDesk\Unattended"
+-    SetRegView 32
++    ; Keep the machine preference across an ordinary uninstall/reinstall.
++    ; Explicit purge above removes it after the profile data is deleted.
+     IfFileExists "$INSTDIR\CrossDesk.exe" 0 unregister_with_sc
+ 
+     DetailPrint "Stopping CrossDesk service"
+     ExecWait '"$INSTDIR\CrossDesk.exe" --service-stop' $0
+     ${If} $0 = 0
+         DetailPrint "Removing CrossDesk service"
+-        ExecWait '"$INSTDIR\CrossDesk.exe" --service-uninstall' $0
++        ExecWait '"$INSTDIR\CrossDesk.exe" --service-uninstall-keep-preferences' $0
+         ${If} $0 = 0
+             Return
+         ${EndIf}
+diff --git a/apps/desktop/src/app/main.cpp b/apps/desktop/src/app/main.cpp
+index 5bdcb2830dee1db984e0701295a43bcbabac4a3e..5d03bf8c979309eafdad7edc0361d48669ec6137 100644
+--- a/apps/desktop/src/app/main.cpp
++++ b/apps/desktop/src/app/main.cpp
+@@ -116,6 +116,7 @@ bool IsServiceCliCommand(const char* arg) {
+          std::strcmp(arg, "--purge-unattended-profile") == 0 ||
+          std::strcmp(arg, "--purge-local-data") == 0 ||
+          std::strcmp(arg, "--service-uninstall") == 0 ||
++         std::strcmp(arg, "--service-uninstall-keep-preferences") == 0 ||
+          std::strcmp(arg, "--service-start") == 0 ||
+          std::strcmp(arg, "--service-stop") == 0 ||
+          std::strcmp(arg, "--service-sas") == 0 ||
+@@ -209,8 +210,8 @@ int HandleServiceCliCommand(const std::string& command) {
+     return static_cast<int>(result);
+   }
+ 
+-  if (command == "--service-uninstall") {
+-    bool success = crossdesk::UninstallCrossDeskService();
++  if (command == "--service-uninstall" || command == "--service-uninstall-keep-preferences") {
++    bool success = crossdesk::UninstallCrossDeskService(command == "--service-uninstall-keep-preferences");
+     std::cout << (success ? "uninstall ok" : "uninstall failed") << std::endl;
+     return success ? 0 : 1;
+   }
 diff --git a/apps/desktop/src/common/scoped_device_identity.h b/apps/desktop/src/common/scoped_device_identity.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..0376da54f1e55fa957bf0e190587b02b859ac1e6
@@ -104,7 +170,7 @@ index 0000000000000000000000000000000000000000..0376da54f1e55fa957bf0e190587b02b
 +
 +#endif  // CROSSDESK_SCOPED_DEVICE_IDENTITY_H_
 diff --git a/apps/desktop/src/config_center/config_center.cpp b/apps/desktop/src/config_center/config_center.cpp
-index b95d207024d6eac430f07a508b43798163f893b7..43b84798f9ad0237c889bdf66e8b61d57564b695 100644
+index b95d207024d6eac430f07a508b43798163f893b7..4a1275b3e5ec5e6ca09bac911df601bd9479faf5 100644
 --- a/apps/desktop/src/config_center/config_center.cpp
 +++ b/apps/desktop/src/config_center/config_center.cpp
 @@ -2,6 +2,7 @@
@@ -115,17 +181,15 @@ index b95d207024d6eac430f07a508b43798163f893b7..43b84798f9ad0237c889bdf66e8b61d5
  #include <chrono>
  #include <cstring>
  #include <cstdint>
-@@ -13,6 +14,9 @@
+@@ -13,6 +14,7 @@
  #include <vector>
  
  #include "SimpleIni.h"
-+#ifdef _WIN32
 +#include "self_hosted_profiles.h"
-+#endif
  #include "autostart.h"
  #include "platform/autostart_backend.h"
  #include "rd_log.h"
-@@ -21,6 +25,7 @@
+@@ -21,6 +23,7 @@
  #ifdef _WIN32
  #include "platform/windows/runtime_daemon.h"
  #include "platform/windows/service/autostart_control.h"
@@ -133,7 +197,7 @@ index b95d207024d6eac430f07a508b43798163f893b7..43b84798f9ad0237c889bdf66e8b61d5
  #endif
  
  #ifdef __APPLE__
-@@ -33,6 +38,41 @@
+@@ -33,6 +36,41 @@
  
  namespace crossdesk {
  
@@ -175,10 +239,69 @@ index b95d207024d6eac430f07a508b43798163f893b7..43b84798f9ad0237c889bdf66e8b61d5
  struct ConfigCenter::IniStorage : CSimpleIniA {
    SlintBackendPreference slint_backend = SlintBackendPreference::automatic;
    std::vector<StartingBitrateCorrection> invalid_start_bitrates;
-@@ -506,11 +546,77 @@ std::string ConfigCenter::ExportSharedHostConfig(std::optional<bool> ip_only,
+@@ -42,6 +80,43 @@ struct ConfigCenter::IniStorage : CSimpleIniA {
+ 
+ namespace {
+ 
++nlohmann::json RelayProfilesJson(const std::vector<SelfHostedProfile>& routes) {
++  auto result = nlohmann::json::array();
++  for (const auto& route : routes)
++    result.push_back({{"id", route.id}, {"name", route.name}, {"host", route.host},
++                      {"port", route.port}, {"ca_certificate", route.ca_certificate},
++                      {"ca_certificate_source", route.ca_certificate_source}});
++  return result;
++}
++
++std::optional<std::vector<SelfHostedProfile>> ParseRelayProfiles(const char* raw) {
++  const auto doc = nlohmann::json::parse(raw, nullptr, false);
++  if (!doc.is_array()) return std::nullopt;
++  const auto parse_address = SelfHostedProfileStore::DefaultAddressParser();
++  std::vector<SelfHostedProfile> profiles;
++  std::set<std::string> ids;
++  std::set<std::pair<std::string, int>> endpoints;
++  for (const auto& item : doc) {
++    if (!item.is_object() || !item.contains("id") || !item.at("id").is_string() ||
++        !item.contains("host") || !item.at("host").is_string() ||
++        !item.contains("port") || !item.at("port").is_number_integer() ||
++        item.at("port") < 1 || item.at("port") > 65535) return std::nullopt;
++    for (const char* field : {"name", "ca_certificate", "ca_certificate_source"})
++      if (item.contains(field) && !item.at(field).is_string()) return std::nullopt;
++    auto id = item.at("id").get<std::string>();
++    const int port = item.at("port").get<int>();
++    const auto host = parse_address(item.at("host").get<std::string>());
++    if (id.empty() || !host || host->normalized_host.empty() ||
++        (host->embedded_port && host->embedded_port != port) || !ids.insert(id).second ||
++        !endpoints.emplace(host->normalized_host, port).second) return std::nullopt;
++    const auto pem = item.value("ca_certificate", std::string{});
++    if (!pem.empty() && !SelfHostedProfileStore::IsValidCertificate(pem)) return std::nullopt;
++    profiles.push_back({std::move(id), item.value("name", std::string{}), host->normalized_host,
++                        port, pem, pem.empty() ? "" : item.value("ca_certificate_source", std::string{})});
++  }
++  return profiles;
++}
++
+ std::optional<ConfigCenter::VIDEO_ENCODE_FORMAT> VideoFormatFromSetting(long value) {
+   using Format = ConfigCenter::VIDEO_ENCODE_FORMAT;
+   switch (value) {
+@@ -394,6 +469,11 @@ int ConfigCenter::CommitIni(bool warn_only) {
+ 
+ int ConfigCenter::StoreValues(
+     std::initializer_list<std::pair<const char*, std::string>> values) {
++  return StoreValues(std::vector<std::pair<const char*, std::string>>(values));
++}
++
++int ConfigCenter::StoreValues(
++    const std::vector<std::pair<const char*, std::string>>& values) {
+   std::vector<std::pair<const char*, std::optional<std::string>>> previous;
+   for (const auto& value : values) {
+     const char* old = ini_->GetValue(section_, value.first, nullptr);
+@@ -506,11 +586,91 @@ std::string ConfigCenter::ExportSharedHostConfig(std::optional<bool> ip_only,
    host.SetBoolValue(section_, "enable_ip_direct", enable_ip.value_or(enable_ip_direct_));
    host.SetBoolValue(section_, "shared_lan_policy", true);
    host.SetBoolValue(section_, "ip_direct_only", ip_only.value_or(IsIpDirectOnly()));
++  // Provision the complete route inventory so SYSTEM can serve inactive routes
++  // too; the companion file remains the desktop source of truth.
++  host.SetValue(section_, "self_hosted_profiles", RelayProfilesJson(InboundSelfHostedProfiles()).dump().c_str());
 +#ifdef _WIN32
 +  if (enable_self_hosted_) {
 +    const auto certificate = SharedSignalCertificate(signal_server_host_, signal_server_port_);
@@ -234,8 +357,19 @@ index b95d207024d6eac430f07a508b43798163f893b7..43b84798f9ad0237c889bdf66e8b61d5
 +int ConfigCenter::MarkSharedSignalCertificateRemoved(const std::string& host, int port) {
 +  if (!enable_self_hosted_ || signal_server_host_ != host || signal_server_port_ != port)
 +    return -1;
-+  return StoreValues({{"self_hosted_ca_certificate",
-+                      SharedCertificateJson(host, port, "", true)}});
++  if (StoreValues({{"self_hosted_ca_certificate",
++                    SharedCertificateJson(host, port, "", true)}}) != 0)
++    return -1;
++  SelfHostedProfileStore profiles(
++      SelfHostedProfileStore::DefaultPathForConfig(config_path_));
++  profiles.Load();
++  for (const auto& profile : profiles.Profiles()) {
++    if (profile.port == port && profile.host == host) {
++      if (!profiles.SetProfileCertificate(profile.id, "")) return -1;
++      break;
++    }
++  }
++  return 0;
 +}
 +
 +std::string ConfigCenter::SharedSignalCertificateFromHostConfig(
@@ -253,10 +387,16 @@ index b95d207024d6eac430f07a508b43798163f893b7..43b84798f9ad0237c889bdf66e8b61d5
  int ConfigCenter::ApplySharedHostConfig(const std::string& contents, bool* save_failed,
                                          bool import_ip_policy, bool apply_lan_availability) {
    if (save_failed) *save_failed = false;
-@@ -545,6 +651,18 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents, bool* save_
+@@ -545,11 +705,30 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents, bool* save_
        kDefaultDisableReceiverPaddingProbing);
    const bool trusted = host.GetBoolValue(section_, "trusted_devices_only", false);
    const bool lock = host.GetBoolValue(section_, "lock_on_disconnect", lock_on_disconnect_.load());
++  std::optional<std::string> profile_inventory;
++  if (const char* raw_profiles = host.GetValue(section_, "self_hosted_profiles", nullptr)) {
++    auto routes = ParseRelayProfiles(raw_profiles);
++    if (!routes) return -1;
++    profile_inventory = RelayProfilesJson(*routes).dump();
++  }
 +#ifdef _WIN32
 +  const char* raw_certificate = host.GetValue(section_, "self_hosted_ca_certificate", nullptr);
 +  std::string certificate;
@@ -272,27 +412,87 @@ index b95d207024d6eac430f07a508b43798163f893b7..43b84798f9ad0237c889bdf66e8b61d5
    MiniRtcSignalServerAddress address{};
    if (!IsValidTurnModeValue(turn) || !format ||
        (self_hosted && (port < 1 || port > 65535 ||
-@@ -561,7 +679,14 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents, bool* save_
+        MiniRtcParseSignalServerAddress(server.data(), server.size(), &address) != 0))) return -1;
+-  if (StoreValues({{"enable_ip_direct", enable_ip ? "true" : "false"},
++  std::vector<std::pair<const char*, std::string>> values = {
++                   {"enable_ip_direct", enable_ip ? "true" : "false"},
+                    {"ip_direct_only", ip_only ? "true" : "false"},
+                    {"enable_self_hosted", self_hosted ? "true" : "false"},
+                    {"signaling_proxy", *proxy},
+@@ -561,7 +740,16 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents, bool* save_
                     {"disable_receiver_padding_probing",
                      disable_receiver_padding_probing ? "true" : "false"},
                     {"trusted_devices_only", trusted ? "true" : "false"},
 -                   {"lock_on_disconnect", lock ? "true" : "false"}}) != 0) {
-+                   {"lock_on_disconnect", lock ? "true" : "false"}
++                   {"lock_on_disconnect", lock ? "true" : "false"}};
++  if (profile_inventory)
++    values.emplace_back("self_hosted_profiles", *profile_inventory);
 +#ifdef _WIN32
-+                   , {"self_hosted_ca_certificate",
++  values.emplace_back("self_hosted_ca_certificate",
 +                      SharedCertificateJson(server, static_cast<int>(port),
-+                                           self_hosted ? certificate : "",
-+                                           self_hosted && certificate.empty() && explicit_empty)}
++                                            self_hosted ? certificate : "",
++                                            self_hosted && certificate.empty() && explicit_empty));
 +#endif
-+                   }) != 0) {
++  if (StoreValues(values) != 0) {
      if (save_failed) *save_failed = true;
      return -1;
    }
+@@ -1129,6 +1317,33 @@ int ConfigCenter::GetDefaultSignalServerPort() const {
+ 
+ bool ConfigCenter::IsSelfHosted() const { return enable_self_hosted_; }
+ 
++std::vector<SelfHostedProfile> ConfigCenter::InboundSelfHostedProfiles() const {
++  SelfHostedProfileStore store(
++      SelfHostedProfileStore::DefaultPathForConfig(config_path_));
++  store.Load();
++  std::error_code companion_error;
++  const bool companion_exists = std::filesystem::exists(store.StoragePath(), companion_error) &&
++                               !companion_error;
++  // An existing companion file, including an intentional empty profiles array,
++  // is authoritative over stale machine inventory.
++#ifdef _WIN32
++  if (!IsLocalSystemProcess() && companion_exists) return store.Profiles();
++#else
++  if (companion_exists) return store.Profiles();
++#endif
++  // SYSTEM receives the provisioned inventory in config.ini and has no user
++  // companion file. Invalid entries are ignored rather than trusted.
++  const char* raw = ini_->GetValue(section_, "self_hosted_profiles", nullptr);
++  if (!raw) {
++    if (enable_self_hosted_ && !signal_server_host_.empty() &&
++        signal_server_port_ > 0 && signal_server_port_ <= 65535)
++      return {SelfHostedProfile{"legacy-active", {}, signal_server_host_,
++                                signal_server_port_, {}, {}}};
++    return {};
++  }
++  return ParseRelayProfiles(raw).value_or(std::vector<SelfHostedProfile>{});
++}
++
+ bool ConfigCenter::IsEnableAutostart() const {
+ #ifdef _WIN32
+   return IsServiceAutostartEnabled();
 diff --git a/apps/desktop/src/config_center/config_center.h b/apps/desktop/src/config_center/config_center.h
-index d52c1d3daa504d5add9185c67e461940883fd4b0..d8cebb2b41f888c89caee8c02ff6094cce45d033 100644
+index d52c1d3daa504d5add9185c67e461940883fd4b0..e23c9b74b19919f00f8340a3a9bc5d3df1a9be2b 100644
 --- a/apps/desktop/src/config_center/config_center.h
 +++ b/apps/desktop/src/config_center/config_center.h
-@@ -173,6 +173,20 @@ class ConfigCenter {
+@@ -23,6 +23,7 @@
+ 
+ #include "privacy/privacy_screen_mode.h"
+ #include "slint_backend_preference.h"
++#include "self_hosted_profiles.h"
+ 
+ namespace crossdesk {
+ 
+@@ -149,6 +150,8 @@ class ConfigCenter {
+   std::string GetDefaultServerHost() const;
+   int GetDefaultSignalServerPort() const;
+   bool IsSelfHosted() const;
++  // Every saved signaling route, including inactive routes and their trust data.
++  std::vector<SelfHostedProfile> InboundSelfHostedProfiles() const;
+   bool IsEnableAutostart() const;
+   bool IsEnableDaemon() const;
+   bool IsEnablePrivacyScreen() const;
+@@ -173,6 +176,20 @@ class ConfigCenter {
    bool IsPortableServicePromptSuppressed() const;
    std::string GetLastPresentedRelease() const;
    std::string GetFileTransferSavePath() const;
@@ -313,15 +513,23 @@ index d52c1d3daa504d5add9185c67e461940883fd4b0..d8cebb2b41f888c89caee8c02ff6094c
  
    int Load(LoadMode mode = LoadMode::RepairFile);
    int Save();
+@@ -192,6 +209,7 @@ class ConfigCenter {
+  private:
+   int CommitIni(bool warn_only = false);
+   int StoreValues(std::initializer_list<std::pair<const char*, std::string>> values);
++  int StoreValues(const std::vector<std::pair<const char*, std::string>>& values);
+   mutable std::mutex file_path_mutex_;
+   std::string config_path_;
+   struct IniStorage;
 diff --git a/apps/desktop/src/config_center/custom_patch_version.h b/apps/desktop/src/config_center/custom_patch_version.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..cdb10979c5d32d1e187f365935a4db71e68e726c
+index 0000000000000000000000000000000000000000..458779218b8ebeb12416e334dc726de774fd63e4
 --- /dev/null
 +++ b/apps/desktop/src/config_center/custom_patch_version.h
 @@ -0,0 +1,3 @@
 +#pragma once
 +
-+#define CROSSDESK_SP_VERSION "1.0.4"
++#define CROSSDESK_SP_VERSION "1.0.5"
 diff --git a/apps/desktop/src/config_center/legacy_identity_owner.h b/apps/desktop/src/config_center/legacy_identity_owner.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..835ce72aab89e52d1f9d3684a48e722303b8e9ff
@@ -1011,17 +1219,18 @@ index 0000000000000000000000000000000000000000..6ceb4ebfe52cf16a3c7c6ab2be50e102
 +inline constexpr char kPublicKey[] = "5f2636c0705eb9d98ef416650a2a9297da89d15cf742b170d04cddd617745332";
 +}  // namespace crossdesk::sp_release
 diff --git a/apps/desktop/src/gui/application/gui_application.cpp b/apps/desktop/src/gui/application/gui_application.cpp
-index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..54d8e6fcd108bff3fd008f3aad8064b7717188e5 100644
+index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..5d5f507aa77c7ec2fef5fa74183a38fd8597962e 100644
 --- a/apps/desktop/src/gui/application/gui_application.cpp
 +++ b/apps/desktop/src/gui/application/gui_application.cpp
-@@ -1,5 +1,6 @@
+@@ -1,5 +1,7 @@
++#include "common/scoped_device_identity.h"
  #include "application/gui_application.h"
  #include "application/login_launch_policy.h"
 +#include "config_center/custom_patch_version.h"
  
  #include <SDL3/SDL.h>
  #include <display_stream_id.h>
-@@ -1664,17 +1665,12 @@ int GuiApplication::Run(bool login_launch) {
+@@ -1664,17 +1666,12 @@ int GuiApplication::Run(bool login_launch) {
                    "%d", signal_port);
    }
  
@@ -1041,7 +1250,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..54d8e6fcd108bff3fd008f3aad8064b7
  #ifdef _WIN32
    // Older credential caches and trust stores are available after settings initialization.
    std::string autostart_migration_error;
-@@ -1716,7 +1712,7 @@ int GuiApplication::Run(bool login_launch) {
+@@ -1716,7 +1713,7 @@ int GuiApplication::Run(bool login_launch) {
    LOG_INFO("Slint backend: {}; {}", backend.backend, backend.diagnostic);
  #endif
    InitializeModules();
@@ -1050,7 +1259,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..54d8e6fcd108bff3fd008f3aad8064b7
  #if CROSSDESK_HAS_UPDATER
    updater_ = std::make_unique<updater::Controller>(path_manager_->GetCachePath());
  #endif
-@@ -1763,6 +1759,7 @@ int GuiApplication::Run(bool login_launch) {
+@@ -1763,6 +1760,7 @@ int GuiApplication::Run(bool login_launch) {
  void GuiApplication::InitializeLogger() { InitLogger(exec_log_path_); }
  
  bool GuiApplication::InitializeSettings() {
@@ -1058,7 +1267,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..54d8e6fcd108bff3fd008f3aad8064b7
    settings_.Load();
    if (!settings_.UpgradeHistory()) return false;
    settings_.SelectHistoryServer();
-@@ -2239,6 +2236,8 @@ void GuiApplication::ResetSettingsUi(bool gallery_window) {
+@@ -2239,6 +2237,8 @@ void GuiApplication::ResetSettingsUi(bool gallery_window) {
    main->set_server_host(signal_server_ip_self_);
    main->set_server_port(signal_server_port_self_);
    main->set_self_host_settings_error("");
@@ -1067,7 +1276,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..54d8e6fcd108bff3fd008f3aad8064b7
    main->set_gallery_resolution_index(ui_->gallery.stream_settings.resolution);
    main->set_gallery_frame_rate_index(ui_->gallery.stream_settings.FrameRateIndex());
    main->set_gallery_resolution_draft(ui_->gallery.stream_settings.resolution);
-@@ -2717,6 +2716,84 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
+@@ -2717,6 +2717,109 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
                                     ? UiText(std::to_string(signal_port))
                                     : slint::SharedString{});
    });
@@ -1078,7 +1287,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..54d8e6fcd108bff3fd008f3aad8064b7
 +  };
 +  const auto apply_certificate = [this, active_certificate](const std::string& previous) {
 +    SyncCustomPatchUi(true);
-+    if (previous == active_certificate()) return slint::SharedString{};
++    const bool active_changed = previous != active_certificate();
 +#ifdef _WIN32
 +    if (!previous.empty() && active_certificate().empty() && config_center_->IsSelfHosted() &&
 +        config_center_->MarkSharedSignalCertificateRemoved(
@@ -1087,13 +1296,37 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..54d8e6fcd108bff3fd008f3aad8064b7
 +#endif
 +    if (!PublishSharedIdentity(true))
 +      return UiText(localization::self_hosted_save_failed[localization_language_index_]);
-+    ApplySettingsFromConfig(true);
++    if (active_changed) ApplySettingsFromConfig(true);
 +    return slint::SharedString{};
 +  };
 +  main->on_self_hosted_profile_action(
 +      [this, active_certificate, apply_certificate](slint::SharedString op, slint::SharedString id,
 +             slint::SharedString name, slint::SharedString host,
 +             slint::SharedString port) {
++        if (std::string_view(op) == "read-identity") {
++          std::string key;
++          if (!id.empty()) {
++            const auto* profile = patch_bridge_.store().FindProfile(std::string(id));
++            if (!profile) return slint::SharedString{};
++            key = scoped_device_identity::Key(profile->host, profile->port);
++          }
++          std::string identity;
++          const auto lang = localization::detail::ClampLanguageIndex(localization_language_index_);
++          const auto label_lang = lang < 4 ? lang : 1;
++          if (!settings_.LoadRelayIdentity(key, identity))
++            return UiText(localization::self_hosted_save_failed[lang]);
++          if (identity.empty()) {
++            static constexpr const char* pending[] = {"尚未取得设备 ID", "Device ID pending",
++                "ID устройства ещё не получен", "尚未取得裝置 ID"};
++            return UiText(pending[label_lang]);
++          }
++          std::string label = "ID   " + CustomPatchBridge::FormatSharedSelfHostedId(identity.c_str());
++          if (identity.size() == 16) {
++            static constexpr const char* password[] = {"密码", "Password", "Пароль", "密碼"};
++            label += "     " + std::string(password[label_lang]) + "   " + identity.substr(10);
++          }
++          return UiText(label);
++        }
 +        const auto previous_route = GetSignalingRoute(*config_center_);
 +        const bool clearing = std::string_view(op) == "clear-certificate";
 +        const auto previous = clearing ? active_certificate() : std::string{};
@@ -1129,6 +1362,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..54d8e6fcd108bff3fd008f3aad8064b7
 +                  return true;
 +                },
 +                [this] { SyncCustomPatchUi(true); },
++                [this] { return PublishSharedIdentity(true); },
 +            });
 +        return clearing && error.empty() ? apply_certificate(previous) : error;
 +      });
@@ -1152,7 +1386,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..54d8e6fcd108bff3fd008f3aad8064b7
    main->on_cancel_update([this] {
  #if CROSSDESK_HAS_UPDATER
      if (updater_ && updater_->busy()) updater_->Cancel();
-@@ -2725,7 +2802,7 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
+@@ -2725,7 +2828,7 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
    main->on_open_manual_download([this] {
      const auto& latest = update_checker_->latest();
      OpenUrl(latest && !latest->download_url.empty() ? latest->download_url
@@ -1161,7 +1395,15 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..54d8e6fcd108bff3fd008f3aad8064b7
    });
    main->on_open_download([this, main] {
  #if CROSSDESK_HAS_UPDATER
-@@ -3835,7 +3912,7 @@ void GuiApplication::PollUpdateCheck() {
+@@ -3585,6 +3688,7 @@ void GuiApplication::Tick() {
+     signal_connection_indicator_.Reset();
+     CreateConnectionPeer();
+   }
++  ReconcileRelayListeners();
+   TickSignalReconnect();
+ #if defined(__linux__) && !defined(__OHOS__)
+   HeadlessConsole::Instance().Poll(
+@@ -3835,7 +3939,7 @@ void GuiApplication::PollUpdateCheck() {
      return;
    }
    const auto& info = *update_checker_->latest();
@@ -1170,7 +1412,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..54d8e6fcd108bff3fd008f3aad8064b7
    release_name_ = info.release_name;
    release_notes_ = info.release_notes;
    release_date_ = info.release_date;
-@@ -4447,6 +4524,7 @@ void GuiApplication::SyncMainWindow() {
+@@ -4447,6 +4551,7 @@ void GuiApplication::SyncMainWindow() {
    ui_->main->set_local_id(UiText(FormatPeerId(client_id_)));
    ui_->main->set_local_password(password_saved_);
    ui_->main->set_password_visible(show_password_);
@@ -1178,7 +1420,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..54d8e6fcd108bff3fd008f3aad8064b7
    {
      std::lock_guard<std::mutex> lock(password_change_mutex_);
      ui_->main->set_password_change_pending(password_change_pending_);
-@@ -4508,7 +4586,7 @@ void GuiApplication::SyncMainWindow() {
+@@ -4508,7 +4613,7 @@ void GuiApplication::SyncMainWindow() {
          main->set_update_check_status(ui::UpdateCheckStatus::CertificateError);
          break;
      }
@@ -1187,7 +1429,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..54d8e6fcd108bff3fd008f3aad8064b7
      main->set_latest_version(UiText(latest_version_));
      main->set_release_name(UiText(release_name_));
      main->set_release_date(UiText(release_date_));
-@@ -6361,6 +6439,12 @@ void GuiApplication::SyncClipboardNotification() {
+@@ -6361,6 +6466,12 @@ void GuiApplication::SyncClipboardNotification() {
    const bool failed = progress.status == Status::Failed;
    using OfferError = Clipboard::FileOfferError;
    const bool unavailable = snapshot->offer_error != OfferError::NoError;
@@ -1200,7 +1442,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..54d8e6fcd108bff3fd008f3aad8064b7
    const auto now = std::chrono::steady_clock::now();
    if (!active && now - snapshot->updated > (failed ? 6s : 3s)) {
      clipboard_.DismissNotification(snapshot->id); hide(); return;
-@@ -6380,9 +6464,14 @@ void GuiApplication::SyncClipboardNotification() {
+@@ -6380,9 +6491,14 @@ void GuiApplication::SyncClipboardNotification() {
        if (current->transfer.status == Status::Receiving) clipboard_.CancelFileReceive(id);
        else clipboard_.DismissNotification(id);
      };
@@ -1217,7 +1459,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..54d8e6fcd108bff3fd008f3aad8064b7
      });
      if (CanUseGlobalPointerPosition()) {
        float x = 0, y = 0;
-@@ -6435,6 +6524,7 @@ void GuiApplication::SyncClipboardNotification() {
+@@ -6435,6 +6551,7 @@ void GuiApplication::SyncClipboardNotification() {
    component->set_active(active); component->set_completed(completed); component->set_failed(failed);
    component->set_action_label(active ? UiText(localization::cancel[localization_language_index_])
                                       : text("关闭"));
@@ -1225,7 +1467,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..54d8e6fcd108bff3fd008f3aad8064b7
    SDL_Rect bounds{};
    if (!SDL_GetDisplayUsableBounds(ui_->clipboard_notification_display, &bounds)) {
      ui_->clipboard_notification_display = SDL_GetPrimaryDisplay();
-@@ -6515,6 +6605,22 @@ void GuiApplication::SyncFileTransferNotifications() {
+@@ -6515,6 +6632,22 @@ void GuiApplication::SyncFileTransferNotifications() {
      return !live.count(item.first) && (notification.info.batch ||
          notification.presentation.dismissed || notification.presentation.result_seen);
    });
@@ -1248,7 +1490,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..54d8e6fcd108bff3fd008f3aad8064b7
    for (auto& [id, notification] : ui_->transfer_notifications) {
      auto& info = notification.info;
      if (!live.count(id) && info.status != Status::Completed &&
-@@ -6585,11 +6691,17 @@ void GuiApplication::SyncFileTransferNotifications() {
+@@ -6585,11 +6718,17 @@ void GuiApplication::SyncFileTransferNotifications() {
      auto& window = *ui_->transfer_window;
      RegisterFontAwesome(window->window());
      const auto dismiss = [this] {
@@ -1269,7 +1511,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..54d8e6fcd108bff3fd008f3aad8064b7
      window->on_open_requested([this] {
        const auto peer = ui_->transfer_details_peer;
        if (!peer.empty()) OpenFileManager(peer, true);
-@@ -6633,6 +6745,7 @@ void GuiApplication::SyncFileTransferNotifications() {
+@@ -6633,6 +6772,7 @@ void GuiApplication::SyncFileTransferNotifications() {
    component->set_can_cancel(ids.size() == 1 && !first.batch && !first.receiving &&
        (first.status == Status::Queued || first.status == Status::Sending));
    component->set_cancel_text(UiText(localization::cancel[localization_language_index_]));
@@ -1277,20 +1519,29 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..54d8e6fcd108bff3fd008f3aad8064b7
    auto& window = component->window();
    const auto size = window.size();
    const float scale = std::max(window.scale_factor(), 0.01f);
-@@ -6681,6 +6794,12 @@ void GuiApplication::SyncFileTransferNotifications() {
+@@ -6681,6 +6821,13 @@ void GuiApplication::SyncFileTransferNotifications() {
  
  }
  
 +void GuiApplication::SyncCustomPatchUi(bool sync_settings_draft) {
 +  if (!ui_) return;
++  const auto active_identity = settings_.ActiveIdentity();
 +  patch_bridge_.SyncWindowModels(ui_->main, ui_->wall, *config_center_,
-+                                 self_hosted_id_, sync_settings_draft);
++                                 active_identity.c_str(), sync_settings_draft);
 +}
 +
  bool GuiApplication::ValidateSelfHostedSettingsFromUi(bool gallery_window) {
    auto& main = ui_->Window(gallery_window);
    const auto input = std::string(main->get_server_host());
-@@ -7127,6 +7246,11 @@ bool GuiApplication::PersistSettingsFromUi(bool gallery_window) {
+@@ -6726,6 +6873,7 @@ bool GuiApplication::SaveSettingsFromUi(bool gallery_window) {
+ }
+ 
+ void GuiApplication::StopIdConnections() {
++  StopRelayListeners();
+   // Never close or recreate the LAN manager, its sessions, or the local host
+   // IPC proxy. The Windows SYSTEM process closes its own network peer.
+   if (!managed_host_frontend_) CloseConnectionPeer();
+@@ -7127,6 +7275,11 @@ bool GuiApplication::PersistSettingsFromUi(bool gallery_window) {
    std::strncpy(file_transfer_save_path_buf_, path.c_str(),
                 sizeof(file_transfer_save_path_buf_) - 1);
    config_center_->SetFileTransferSavePath(path);
@@ -1302,7 +1553,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..54d8e6fcd108bff3fd008f3aad8064b7
  
    if (wall_changed) {
      ui_->gallery.stream_settings = *wall_settings;
-@@ -7169,6 +7293,20 @@ void GuiApplication::LoadHistoryWorkspace() {
+@@ -7169,6 +7322,20 @@ void GuiApplication::LoadHistoryWorkspace() {
  }
  
  void GuiApplication::ApplySettingsFromConfig(bool reconnect) {
@@ -1351,6 +1602,48 @@ index 8d502639dce4dc3bb048487704c947d252b55f3e..2ec5ab363f9b7fedfe9a7826f4dd3faf
  #if (defined(__linux__) && !defined(__OHOS__)) && !defined(__APPLE__)
    bool use_xwayland_gui_ = false;
    bool use_x11_custom_titlebar_ = false;
+diff --git a/apps/desktop/src/gui/features/file_transfer/file_transfer_manager.cpp b/apps/desktop/src/gui/features/file_transfer/file_transfer_manager.cpp
+index 043f5dd8f8bc4c6e95f030f2f8ccf853c6c33fd8..10e9164da22aa5356921e8427a98aeb41f98c9c9 100644
+--- a/apps/desktop/src/gui/features/file_transfer/file_transfer_manager.cpp
++++ b/apps/desktop/src/gui/features/file_transfer/file_transfer_manager.cpp
+@@ -140,9 +140,11 @@ void FileTransferManager::ProcessQueue(std::shared_ptr<RemoteSession> props) {
+       peer = props ? props->peer_ : owner_.peer_;
+       events = props ? props->peer_events_ : owner_.peer_events_;
+     }
+-    if (!props && file.remote_id.rfind("lan/", 0) == 0) {
++    if (!props && (file.remote_id.rfind("lan/", 0) == 0 ||
++                   file.remote_id.rfind("relay/", 0) == 0)) {
+       events = owner_.ControllerEvents(file.remote_id);
+-      peer = events ? events->DirectPeer() : nullptr;
++      peer = events && (events->IsDirect() || events->IsSecondaryRoute())
++          ? events->DirectPeer() : owner_.peer_;
+     }
+     auto session = std::make_shared<file_transfer::Session>(
+         [this, peer, events, file, props](const char*, const char* data, size_t size) {
+@@ -392,9 +394,11 @@ std::shared_ptr<FileReceiver> FileTransferManager::ReceiverFor(
+     peer = props ? props->peer_ : owner_.peer_;
+     events = props ? props->peer_events_ : owner_.peer_events_;
+   }
+-  if (!props && remote.rfind("lan/", 0) == 0) {
++  if (!props && (remote.rfind("lan/", 0) == 0 ||
++                 remote.rfind("relay/", 0) == 0)) {
+     events = owner_.ControllerEvents(remote);
+-    peer = events ? events->DirectPeer() : nullptr;
++    peer = events && (events->IsDirect() || events->IsSecondaryRoute())
++        ? events->DirectPeer() : owner_.peer_;
+   }
+   if (!peer || !events || events.get() != handler || (props && (props->closing_ || props->view_only_))) return {};
+   std::shared_ptr<FileReceiver> receiver;
+@@ -770,7 +774,8 @@ bool FileTransferManager::SendBrowserFrame(const std::string& remote, const char
+   if (!events || (expected && expected != events.get())) return false;
+   auto callback = events->EnterCallback();
+   if (!callback || !events->DataAllowed()) return false;
+-  MiniRtcPeerPtr* peer = events->IsDirect() ? events->DirectPeer() : props ? props->peer_ : owner_.peer_;
++  MiniRtcPeerPtr* peer = (events->IsDirect() || events->IsSecondaryRoute())
++      ? events->DirectPeer() : props ? props->peer_ : owner_.peer_;
+   if (!peer) return false;
+   const auto wire_id = events->WireId(remote);
+   return PeerSendReliableDataFrameToPeer(peer, data, size, label.c_str(), wire_id.data(), wire_id.size()) == 0;
 diff --git a/apps/desktop/src/gui/features/file_transfer/transfer_wave_dismissal.h b/apps/desktop/src/gui/features/file_transfer/transfer_wave_dismissal.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..8429031fe92642f2f21a65eac1fd3696c9db201a
@@ -1493,10 +1786,10 @@ index 0000000000000000000000000000000000000000..5113569b4bafa7ce2b9b5f453f11d311
 +#endif
 diff --git a/apps/desktop/src/gui/features/settings/custom_patch_bridge.cpp b/apps/desktop/src/gui/features/settings/custom_patch_bridge.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..59c50065fd1e7579e1c7023e5c78ed8b3e94b16c
+index 0000000000000000000000000000000000000000..c500c9a37350fe2a5ee7001944b0b59af6a7f672
 --- /dev/null
 +++ b/apps/desktop/src/gui/features/settings/custom_patch_bridge.cpp
-@@ -0,0 +1,372 @@
+@@ -0,0 +1,377 @@
 +// Asio selects Winsock2 before the desktop and Slint headers include windows.h.
 +#include "features/settings/connection_probe.h"
 +#include "features/settings/custom_patch_bridge.h"
@@ -1550,9 +1843,10 @@ index 0000000000000000000000000000000000000000..59c50065fd1e7579e1c7023e5c78ed8b
 +    last_signature_.clear();
 +    return;
 +  }
-+  store_.SyncWithConfiguredEndpoint(config.GetSignalServerHost(),
-+                                    config.GetSignalServerPort(),
-+                                    config.IsSelfHosted());
++  if (!exists || config.IsSelfHosted())
++    store_.SyncWithConfiguredEndpoint(config.GetSignalServerHost(),
++                                      config.GetSignalServerPort(),
++                                      config.IsSelfHosted());
 +  if (const auto* active = store_.ActiveProfile()) {
 +    if (config.GetSignalServerHost().empty() ||
 +        config.GetSignalServerPort() <= 0) {
@@ -1773,6 +2067,8 @@ index 0000000000000000000000000000000000000000..59c50065fd1e7579e1c7023e5c78ed8b
 +    }
 +    last_signature_.clear();
 +    if (hooks.sync_ui_draft) hooks.sync_ui_draft();
++    if (hooks.publish_inventory && !hooks.publish_inventory())
++      return ToShared(localization::self_hosted_save_failed[lang]);
 +    return {};
 +  }
 +
@@ -1799,6 +2095,8 @@ index 0000000000000000000000000000000000000000..59c50065fd1e7579e1c7023e5c78ed8b
 +    }
 +    last_signature_.clear();
 +    if (hooks.sync_ui_draft) hooks.sync_ui_draft();
++    if (hooks.publish_inventory && !hooks.publish_inventory())
++      return ToShared(localization::self_hosted_save_failed[lang]);
 +    return {};
 +  }
 +
@@ -1871,10 +2169,10 @@ index 0000000000000000000000000000000000000000..59c50065fd1e7579e1c7023e5c78ed8b
 +}  // namespace crossdesk
 diff --git a/apps/desktop/src/gui/features/settings/custom_patch_bridge.h b/apps/desktop/src/gui/features/settings/custom_patch_bridge.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..ff69c7e8bf6f7c112f93d1d56affefb09d429147
+index 0000000000000000000000000000000000000000..2a4c50d4e57a8729698096775a50d5ee268d47a8
 --- /dev/null
 +++ b/apps/desktop/src/gui/features/settings/custom_patch_bridge.h
-@@ -0,0 +1,98 @@
+@@ -0,0 +1,99 @@
 +#ifndef CROSSDESK_GUI_FEATURES_SETTINGS_CUSTOM_PATCH_BRIDGE_H_
 +#define CROSSDESK_GUI_FEATURES_SETTINGS_CUSTOM_PATCH_BRIDGE_H_
 +
@@ -1902,6 +2200,7 @@ index 0000000000000000000000000000000000000000..ff69c7e8bf6f7c112f93d1d56affefb0
 +    std::function<bool()> is_switching_busy;
 +    std::function<bool()> publish_and_apply;
 +    std::function<void()> sync_ui_draft;
++    std::function<bool()> publish_inventory;
 +  };
 +
 +  CustomPatchBridge();
@@ -1974,7 +2273,7 @@ index 0000000000000000000000000000000000000000..ff69c7e8bf6f7c112f93d1d56affefb0
 +
 +#endif  // CROSSDESK_GUI_FEATURES_SETTINGS_CUSTOM_PATCH_BRIDGE_H_
 diff --git a/apps/desktop/src/gui/features/settings/settings_manager.cpp b/apps/desktop/src/gui/features/settings/settings_manager.cpp
-index 11b25e2c856871ee4980ea4d3161e8a26a3b0627..b2b56ae2282f7cdeaab4d259496478a00ef795ce 100644
+index 11b25e2c856871ee4980ea4d3161e8a26a3b0627..7b0f0d872d69d9630629711aaed44f315c037c37 100644
 --- a/apps/desktop/src/gui/features/settings/settings_manager.cpp
 +++ b/apps/desktop/src/gui/features/settings/settings_manager.cpp
 @@ -1,4 +1,4 @@
@@ -2055,8 +2354,36 @@ index 11b25e2c856871ee4980ea4d3161e8a26a3b0627..b2b56ae2282f7cdeaab4d259496478a0
  
    legacy_history_ =
        std::make_shared<Thumbnail>(owner_.cache_path_ + "/thumbnails/",
-@@ -488,25 +512,15 @@ int SettingsManager::Load() {
+@@ -486,27 +510,43 @@ int SettingsManager::Load() {
+   return 0;
+ }
  
++bool SettingsManager::LoadRelayIdentity(const std::string& endpoint_key,
++                                       std::string& identity) {
++  std::lock_guard lock(cache_mutex_);
++  identity.clear();
++  if (endpoint_key.empty()) {
++    identity = cache_v2_.client_id_with_password;
++    return identity.empty() || scoped_device_identity::ValidIdentity(identity);
++  }
++  credential_store::Secret value;
++  const auto status = scoped_device_identity::Load(endpoint_key, value);
++  if (status == scoped_device_identity::Status::Loaded) identity = value.text;
++  return status != scoped_device_identity::Status::Error;
++}
++
++bool SettingsManager::PersistRelayIdentity(const std::string& endpoint_key,
++                                          const std::string& identity) {
++  if (!scoped_device_identity::ValidIdentity(identity)) return false;
++  std::lock_guard lock(cache_mutex_);
++  if (endpoint_key.empty()) {
++    CopyString(owner_.client_id_with_password_, identity.c_str());
++    return SaveLocked() == 0;
++  }
++  return scoped_device_identity::Save(endpoint_key, identity) &&
++         owner_.PublishSharedIdentity();
++}
++
  bool SettingsManager::LoadCachedSelfHostedIdentity() {
    std::lock_guard<std::mutex> lock(cache_mutex_);
 -  if ((!ReadV3Locked() && !ReadV2Locked()) ||
@@ -2088,7 +2415,7 @@ index 11b25e2c856871ee4980ea4d3161e8a26a3b0627..b2b56ae2282f7cdeaab4d259496478a0
    return true;
  }
  
-@@ -567,10 +581,14 @@ bool SettingsManager::StagePendingPasswordChange(
+@@ -567,10 +607,14 @@ bool SettingsManager::StagePendingPasswordChange(
    }
  
    std::lock_guard<std::mutex> lock(cache_mutex_);
@@ -2106,7 +2433,7 @@ index 11b25e2c856871ee4980ea4d3161e8a26a3b0627..b2b56ae2282f7cdeaab4d259496478a0
         request_id != cache_v3_.pending_request_id)) {
      LOG_WARN("Refuse to overwrite an unresolved password change");
      return false;
-@@ -593,10 +611,13 @@ std::string SettingsManager::PendingPasswordChangeIdentity(
+@@ -593,10 +637,13 @@ std::string SettingsManager::PendingPasswordChangeIdentity(
      std::string* request_id) const {
    std::lock_guard<std::mutex> lock(cache_mutex_);
    if (request_id) request_id->clear();
@@ -2124,7 +2451,7 @@ index 11b25e2c856871ee4980ea4d3161e8a26a3b0627..b2b56ae2282f7cdeaab4d259496478a0
      return {};
    }
    if (request_id) *request_id = cache_v3_.pending_request_id;
-@@ -612,6 +633,11 @@ bool SettingsManager::PromotePendingPasswordChange() {
+@@ -612,6 +659,11 @@ bool SettingsManager::PromotePendingPasswordChange() {
    const CacheV3 previous = cache_v3_;
    const std::string identity = cache_v3_.pending_identity;
    const bool self_hosted = cache_v3_.pending_self_hosted;
@@ -2136,7 +2463,7 @@ index 11b25e2c856871ee4980ea4d3161e8a26a3b0627..b2b56ae2282f7cdeaab4d259496478a0
    ActivateIdentity(identity.c_str(), self_hosted);
    std::memset(cache_v3_.pending_identity, 0,
                sizeof(cache_v3_.pending_identity));
-@@ -621,7 +647,8 @@ bool SettingsManager::PromotePendingPasswordChange() {
+@@ -621,7 +673,8 @@ bool SettingsManager::PromotePendingPasswordChange() {
    cache_v3_.pending_self_hosted = false;
    std::memset(cache_v3_.pending_request_id, 0,
                sizeof(cache_v3_.pending_request_id));
@@ -2146,7 +2473,7 @@ index 11b25e2c856871ee4980ea4d3161e8a26a3b0627..b2b56ae2282f7cdeaab4d259496478a0
      // The already-durable pending credential remains the recovery source on
      // disk. Keep it in memory as well so a reconnect in this process retries
      // the credential that the server has accepted.
-@@ -636,6 +663,11 @@ bool SettingsManager::ClearPendingPasswordChange() {
+@@ -636,6 +689,11 @@ bool SettingsManager::ClearPendingPasswordChange() {
    if (cache_v3_.pending_identity[0] == '\0') {
      return true;
    }
@@ -2158,7 +2485,7 @@ index 11b25e2c856871ee4980ea4d3161e8a26a3b0627..b2b56ae2282f7cdeaab4d259496478a0
  
    const CacheV3 previous = cache_v3_;
    std::memset(cache_v3_.pending_identity, 0,
-@@ -653,18 +685,46 @@ bool SettingsManager::ClearPendingPasswordChange() {
+@@ -653,18 +711,46 @@ bool SettingsManager::ClearPendingPasswordChange() {
    return true;
  }
  
@@ -2208,10 +2535,21 @@ index 11b25e2c856871ee4980ea4d3161e8a26a3b0627..b2b56ae2282f7cdeaab4d259496478a0
    const auto [_, address, port] = GetSignalServerSettings(*owner_.config_center_);
    return std::filesystem::path(owner_.cache_path_) / "recent_servers" /
 diff --git a/apps/desktop/src/gui/features/settings/settings_manager.h b/apps/desktop/src/gui/features/settings/settings_manager.h
-index f7570729f58e80d41c81fb2fc24e36a4e56e134d..5d57350d8778da543fa80d465d0f08b8c5ff9b60 100644
+index f7570729f58e80d41c81fb2fc24e36a4e56e134d..8239cfe9e80efd3cacf943c4284b7a70e662ec70 100644
 --- a/apps/desktop/src/gui/features/settings/settings_manager.h
 +++ b/apps/desktop/src/gui/features/settings/settings_manager.h
-@@ -40,11 +40,17 @@ public:
+@@ -25,6 +25,10 @@ public:
+   int Load();
+   std::string ActiveIdentity() const;
+   bool ApplyHostIdentity(const std::string& identity, bool self_hosted);
++  // The official server uses the empty key. A successful read may be empty
++  // for a route that has never registered this installation.
++  bool LoadRelayIdentity(const std::string& endpoint_key, std::string& identity);
++  bool PersistRelayIdentity(const std::string& endpoint_key, const std::string& identity);
+ 
+   bool UpgradeHistory();
+   bool SelectHistoryServer();
+@@ -40,11 +44,17 @@ public:
    // Loads the cached self-hosted identity into the owner's active connection
    // fields. Returns true only when a non-empty identity was restored.
    bool LoadCachedSelfHostedIdentity();
@@ -2231,7 +2569,7 @@ index f7570729f58e80d41c81fb2fc24e36a4e56e134d..5d57350d8778da543fa80d465d0f08b8
    // Password rotation is deliberately persisted in two phases. The active
    // credential remains usable while the pending credential records the value
 diff --git a/apps/desktop/src/gui/runtime/connection_runtime.cpp b/apps/desktop/src/gui/runtime/connection_runtime.cpp
-index 2976f538632209ab086cfe4fd9558860c86c08b8..da97268e08533a1f16ddc4585390ab3228b8ce70 100644
+index 2976f538632209ab086cfe4fd9558860c86c08b8..0f373c8d470a1bb861c842d1c84d19d12a07c0a3 100644
 --- a/apps/desktop/src/gui/runtime/connection_runtime.cpp
 +++ b/apps/desktop/src/gui/runtime/connection_runtime.cpp
 @@ -10,6 +10,7 @@
@@ -2242,7 +2580,130 @@ index 2976f538632209ab086cfe4fd9558860c86c08b8..da97268e08533a1f16ddc4585390ab32
  #include "platform/video_renderer.h"
  #include "rd_log.h"
  #include "rendering/video_frame_diagnostics.h"
-@@ -855,10 +856,12 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
+@@ -256,6 +257,7 @@ void GuiRuntime::HandlePresenceProbeTimeout() {
+ void GuiRuntime::HandleServerControllerDisconnected(
+     const std::string& remote_id, const char* reason) {
+   if (auto events = ControllerEvents(remote_id)) {
++    ForgetControllerTrust(remote_id, events.get());
+     events->ClipboardText().Forget(remote_id);
+     transfers_.Cancel(events.get(), remote_id);
+   }
+@@ -546,6 +548,48 @@ void GuiRuntime::CloseServerController(const std::string& remote_id) {
+     if (session && lan_) lan_->Close(session);
+     return;
+   }
++  if (remote_id.rfind("relay/", 0) == 0) {
++    std::shared_ptr<PeerEventHandler> events;
++    MiniRtcPeerPtr* peer = nullptr;
++    {
++      std::shared_lock lock(remote_sessions_mutex_);
++      const auto slash = remote_id.rfind('/');
++      const auto prefix = slash == std::string::npos ? remote_id : remote_id.substr(0, slash + 1);
++      if (auto it = relay_controller_routes_.find(prefix);
++          it != relay_controller_routes_.end()) {
++        events = it->second;
++        peer = events->DirectPeer();
++      }
++    }
++#ifdef _WIN32
++    if (!peer && managed_host_frontend_) {
++      bool mirrored = false;
++      {
++        std::lock_guard mirror_lock(local_host_state_mutex_);
++        mirrored = mirrored_controllers_.contains(remote_id);
++      }
++      if (mirrored) {
++        peer = peer_;
++        if (peer && peer_events_) {
++          auto callback = peer_events_->EnterCallback();
++          if (callback && PeerDisconnectPeerConnection(
++                  peer, client_id_, remote_id.c_str()) != 0)
++            LOG_WARN("Could not queue mirrored relay controller disconnect");
++        }
++        return;
++      }
++    }
++#endif
++    if (!peer || !events || !events->DataAllowed()) return;
++    const auto wire = events->WireId(remote_id);
++    const auto& transmission = events->DirectTransmissionId();
++    if (transmission.empty()) return;
++    auto callback = events->EnterCallback();
++    if (!callback) return;
++    if (PeerDisconnectPeerConnection(peer, transmission.c_str(), wire.c_str()) != 0)
++      LOG_WARN("Could not queue relay controller disconnect notification");
++    return;
++  }
+   if (!peer_ || remote_id.empty() || controller_cleanup_tasks_.count(remote_id))
+     return;
+   controller_cleanup_tasks_[remote_id] = session_cleanup_queue_.PostTask(
+@@ -557,6 +601,35 @@ void GuiRuntime::CloseServerController(const std::string& remote_id) {
+       });
+ }
+ 
++void GuiRuntime::CloseRelayControllers(const std::string& route_prefix,
++                                       PeerEventHandler* events) {
++  if (events) transfers_.Cancel(events);
++  std::vector<std::string> controllers;
++  {
++    std::shared_lock lock(connection_status_mutex_);
++    for (const auto& [id, _] : connection_status_) {
++      if (id.rfind(route_prefix, 0) == 0) controllers.push_back(id);
++    }
++  }
++  for (const auto& id : controllers)
++    HandleServerControllerDisconnected(id, "relay_listener_stopped");
++#ifdef _WIN32
++  {
++    std::lock_guard lock(local_host_state_mutex_);
++    std::erase_if(local_controller_info_, [&](const auto& item) {
++      return item.first.rfind(route_prefix, 0) == 0;
++    });
++  }
++#endif
++  {
++    std::lock_guard lock(controller_trust_mutex_);
++    std::erase_if(controller_trust_, [&](const auto& item) {
++      return item.first.rfind(route_prefix, 0) == 0 &&
++             (!events || item.second.events == events);
++    });
++  }
++}
++
+ void GuiRuntime::CloseConnectionPeer() {
+   signal_retry_at_ = {};
+   if (!peer_) {
+@@ -575,17 +648,24 @@ void GuiRuntime::CloseConnectionPeer() {
+   std::vector<std::string> controllers;
+   {
+     std::shared_lock lock(connection_status_mutex_);
+-    for (const auto& [id, status] : connection_status_)
+-      if (id.rfind("lan/", 0) != 0) controllers.push_back(id);
++    for (const auto& [id, _] : connection_status_)
++      if (id.rfind("lan/", 0) != 0 && id.rfind("relay/", 0) != 0)
++        controllers.push_back(id);
+   }
+   for (const auto& id : controllers)
+     HandleServerControllerDisconnected(id, "peer_closed");
+ #ifdef _WIN32
+   {
+     std::lock_guard lock(local_host_state_mutex_);
+-    mirrored_controllers_.clear();
+-    detached_mirror_history_.clear();
+-    local_controller_info_.clear();
++    std::erase_if(mirrored_controllers_, [](const auto& item) {
++      return item.first.rfind("relay/", 0) != 0;
++    });
++    std::erase_if(detached_mirror_history_, [](const auto& item) {
++      return item.first.rfind("relay/", 0) != 0;
++    });
++    std::erase_if(local_controller_info_, [](const auto& item) {
++      return item.first.rfind("relay/", 0) != 0;
++    });
+     local_host_status_.controllers_dirty = true;
+   }
+ #endif
+@@ -855,10 +935,12 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
          memcpy(&props->params_, &params_, sizeof(MiniRtcParams));
          props->params_.user_id = props->local_id_.c_str();
          props->params_.on_receive_video_frame = PeerEventHandler::OnReceiveVideoBuffer;
@@ -2259,7 +2720,7 @@ index 2976f538632209ab086cfe4fd9558860c86c08b8..da97268e08533a1f16ddc4585390ab32
  
          props->connection_status_.store(MiniRtcConnectionStatus::MiniRtcConnectionConnecting);
 diff --git a/apps/desktop/src/gui/runtime/gui_runtime.cpp b/apps/desktop/src/gui/runtime/gui_runtime.cpp
-index 8f7d31b8b3c48e903abd0ea3ce2e58235be01543..1f2546d0b659ead9033e4d517d743a98e9732bda 100644
+index 8f7d31b8b3c48e903abd0ea3ce2e58235be01543..c466c8c5ee7308fba582b61a92c2ed49d00edd8f 100644
 --- a/apps/desktop/src/gui/runtime/gui_runtime.cpp
 +++ b/apps/desktop/src/gui/runtime/gui_runtime.cpp
 @@ -1,4 +1,5 @@
@@ -2268,6 +2729,22 @@ index 8f7d31b8b3c48e903abd0ea3ce2e58235be01543..1f2546d0b659ead9033e4d517d743a98
  
  #include <SDL3/SDL_timer.h>
  
+@@ -29,7 +30,6 @@
+ #endif
+ 
+ namespace crossdesk {
+-
+ GuiRuntime::GuiRuntime()
+     : clipboard_(*this), devices_(*this), transfers_(*this), settings_(*this),
+       keyboard_(*this),
+@@ -71,6 +71,7 @@ GuiRuntime::GuiRuntime()
+           }) {}
+ 
+ GuiRuntime::~GuiRuntime() {
++  StopRelayListeners();
+   {
+     std::lock_guard lock(automation_mutex_);
+     automation_closing_ = true;
 @@ -321,8 +322,29 @@ bool GuiRuntime::AttachExistingGuiIdentity(bool interactive, std::string& error)
      error.clear();
      return true;  // Release the GUI owner before opening the standalone peer.
@@ -2298,8 +2775,23 @@ index 8f7d31b8b3c48e903abd0ea3ce2e58235be01543..1f2546d0b659ead9033e4d517d743a98
    return true;
  }
  #endif
-@@ -366,7 +388,13 @@ int GuiRuntime::CreateConnectionPeer() {
+@@ -334,6 +356,7 @@ bool GuiRuntime::PublishSharedIdentity(bool include_config) {
+     pending_local_config_ =
+         {{"op", "config"}, {"config", config_center_->ExportSharedHostConfig()},
+          {"keep_lan_policy", reconcile_host_lan_policy_},
++         {"seed_identities", LocalRelayIdentities()},
+          {"privacy_on_connect", config_center_->IsEnablePrivacyScreen()},
+          {"privacy_display_off", config_center_->GetPrivacyScreenMode() == PrivacyScreenMode::display_off},
+          {"request", ++next_local_config_request_}};
+@@ -364,9 +387,20 @@ int GuiRuntime::CreateConnectionPeer() {
+   }
+   // Tick retries after the old peer's leave notification and socket shutdown.
    if (connection_peer_cleanup_.valid()) return 0;
++  if (relay_listeners_) {
++    const bool self = config_center_->IsSelfHosted();
++    relay_listeners_->RetirePrimary(self ? config_center_->GetSignalServerHost() : config_center_->GetDefaultServerHost(),
++                                    self ? config_center_->GetSignalServerPort() : config_center_->GetDefaultSignalServerPort());
++  }
    {
      std::unique_lock lock(remote_sessions_mutex_);
 -    peer_events_ = std::make_shared<PeerEventHandler>(*this, unattended_host_ ? nullptr : thumbnail_);
@@ -2313,7 +2805,7 @@ index 8f7d31b8b3c48e903abd0ea3ce2e58235be01543..1f2546d0b659ead9033e4d517d743a98
    }
    params_.use_cfg_file = false;
  
-@@ -379,21 +407,15 @@ int GuiRuntime::CreateConnectionPeer() {
+@@ -379,21 +413,15 @@ int GuiRuntime::CreateConnectionPeer() {
  
      std::string current_self_hosted_ip = config_center_->GetSignalServerHost();
      bool use_cached_id = false;
@@ -2337,7 +2829,7 @@ index 8f7d31b8b3c48e903abd0ea3ce2e58235be01543..1f2546d0b659ead9033e4d517d743a98
      }
  
      if (use_cached_id && strlen(self_hosted_id_) > 0) {
-@@ -515,7 +537,7 @@ int GuiRuntime::CreateConnectionPeer() {
+@@ -515,7 +543,7 @@ int GuiRuntime::CreateConnectionPeer() {
    if (unattended_host_ && devices_.EnsureCaptureReady() != 0) return -1;
    {
      std::unique_lock lock(remote_sessions_mutex_);
@@ -2346,29 +2838,301 @@ index 8f7d31b8b3c48e903abd0ea3ce2e58235be01543..1f2546d0b659ead9033e4d517d743a98
          preferred_video_codec_, managed_host_frontend_ ? "" : config_center_->GetSignalingProxy().c_str());
    }
    if (peer_) {
+@@ -535,10 +563,7 @@ int GuiRuntime::CreateConnectionPeer() {
+         const auto connection = channel.lock();
+         return connection && connection->Send(message);
+       });
+-      local_host_->Send({{"op", "hello"},
+-          {"privacy_on_connect", config_center_->IsEnablePrivacyScreen()},
+-          {"privacy_display_off", config_center_->GetPrivacyScreenMode() == PrivacyScreenMode::display_off},
+-          {"privacy_requested", privacy_.Requested() || config_center_->IsEnablePrivacyScreen()}});
++      SendLocalHostHello();
+       LOG_INFO("GUI waiting for persistent host status");
+       return 0;
+     }
+diff --git a/apps/desktop/src/gui/runtime/gui_runtime.h b/apps/desktop/src/gui/runtime/gui_runtime.h
+index 9a1df9706829e8fca6bceadf53742963d987aed0..54d1e198358e6ce6e1cef6c17660c64a5fddc8d1 100644
+--- a/apps/desktop/src/gui/runtime/gui_runtime.h
++++ b/apps/desktop/src/gui/runtime/gui_runtime.h
+@@ -37,6 +37,7 @@ namespace crossdesk::unlock { struct HostExchange; }
+ #include "runtime/announcement_inbox.h"
+ #include "runtime/peer_event_handler.h"
+ #include "runtime/peer_transport.h"
++#include "runtime/relay_listener.h"
+ #include "runtime/privacy_session_policy.h"
+ #include "runtime/trusted_devices.h"
+ #ifdef __APPLE__
+@@ -54,6 +55,7 @@ namespace crossdesk {
+ // Shared GUI runtime. It owns subsystem controllers and cross-cutting session
+ // state, but no window lifecycle, UI view, or transport callback methods.
+ class GuiRuntime : protected gui_detail::GuiState {
++  friend class RelayListenerRegistry;
+  protected:
+   using FileTransferState = gui_detail::FileTransferState;
+   using RemoteSession = gui_detail::RemoteSession;
+@@ -69,6 +71,12 @@ class GuiRuntime : protected gui_detail::GuiState {
+   GuiRuntime();
+   ~GuiRuntime();
+ 
++  void ReconcileRelayListeners();
++  void StopRelayListeners();
++  void InvalidateRelayListeners();
++  void CloseRelayControllers(const std::string& route_prefix,
++                            PeerEventHandler* events);
++
+   std::filesystem::path LanDirectory() const;
+   void InitializeLan();
+   void ApplyLanSettings();
+@@ -93,6 +101,7 @@ class GuiRuntime : protected gui_detail::GuiState {
+   std::shared_ptr<lan::Session> lan_connecting_;
+   bool lan_stopping_ = false;
+   bool stopping_ = false;
++  std::unique_ptr<RelayListenerRegistry> relay_listeners_;
+   std::chrono::steady_clock::time_point shutdown_report_at_{};
+   struct LanController {
+     std::shared_ptr<lan::Session> session;
+@@ -101,6 +110,11 @@ class GuiRuntime : protected gui_detail::GuiState {
+   // Protected by remote_sessions_mutex_; snapshots acquire callback leases
+   // before releasing that lock, so removal cannot race a raw Peer use.
+   std::map<std::string, LanController> lan_controllers_;
++  // Secondary relay controller routes are keyed by handler->RoutePrefix(),
++  // including the trailing slash (relay/<endpoint-key>/). The handler owns
++  // the bound peer.
++  // Protected by remote_sessions_mutex_ alongside lan_controllers_.
++  std::map<std::string, std::shared_ptr<PeerEventHandler>> relay_controller_routes_;
+   int CreateConnectionPeer();
+   // Called only on the owning GUI/host thread. A managed frontend may keep
+   // its local IPC proxy but must not start independent ID viewer peers.
+@@ -344,6 +358,9 @@ class GuiRuntime : protected gui_detail::GuiState {
+   bool ForwardUserSessionData(const std::string& id, const std::string& stream,
+                               const char* data, size_t size, bool trusted);
+   void PublishLocalHostStatus();
++  void SendLocalHostHello();
++  nlohmann::json LocalRelayIdentities();
++  bool SyncLocalRelayIdentities(const nlohmann::json& identities, bool seed_only);
+   bool SendLocalHostCommand(nlohmann::json message);
+ #endif
+   bool UserSessionFeaturesAvailable() const {
+diff --git a/apps/desktop/src/gui/runtime/lan_runtime.cpp b/apps/desktop/src/gui/runtime/lan_runtime.cpp
+index 699df9b02583494183647bcb28b565ca55d0660a..221ce2ee2c8e294bb34377c470e4bf77d4f74ffa 100644
+--- a/apps/desktop/src/gui/runtime/lan_runtime.cpp
++++ b/apps/desktop/src/gui/runtime/lan_runtime.cpp
+@@ -275,9 +275,21 @@ std::shared_ptr<PeerEventHandler> GuiRuntime::ControllerEvents(
+     const std::string& id) {
+   std::shared_lock lock(remote_sessions_mutex_);
+   auto it = lan_controllers_.find(id);
+-  return it == lan_controllers_.end()
+-             ? (id.rfind("lan/", 0) == 0 ? nullptr : peer_events_)
+-             : it->second.events;
++  if (it != lan_controllers_.end()) return it->second.events;
++  if (id.rfind("relay/", 0) == 0) {
++    const auto slash = id.rfind('/');
++    const auto prefix = slash == std::string::npos ? id : id.substr(0, slash + 1);
++    auto relay = relay_controller_routes_.find(prefix);
++    if (relay != relay_controller_routes_.end()) return relay->second;
++#ifdef _WIN32
++    if (managed_host_frontend_) {
++      std::lock_guard mirror_lock(local_host_state_mutex_);
++      if (mirrored_controllers_.contains(id)) return peer_events_;
++    }
++#endif
++    return nullptr;
++  }
++  return id.rfind("lan/", 0) == 0 ? nullptr : peer_events_;
+ }
+ int GuiRuntime::WithController(
+     const std::string& id,
+@@ -286,10 +298,35 @@ int GuiRuntime::WithController(
+   if (require_trusted && !TrustedControllerAllowed(id)) return -1;
+   std::shared_lock lock(remote_sessions_mutex_);
+   auto it = lan_controllers_.find(id);
+-  auto events = it == lan_controllers_.end() ? peer_events_ : it->second.events;
+-  if (it == lan_controllers_.end() && id.rfind("lan/", 0) == 0) return -1;
+-  MiniRtcPeerPtr* peer =
+-      it == lan_controllers_.end() ? peer_ : it->second.session->peer;
++  std::shared_ptr<PeerEventHandler> events;
++  MiniRtcPeerPtr* peer = nullptr;
++  if (it != lan_controllers_.end()) {
++    events = it->second.events;
++    peer = it->second.session->peer;
++  } else if (id.rfind("relay/", 0) == 0) {
++    const auto slash = id.rfind('/');
++    const auto prefix = slash == std::string::npos ? id : id.substr(0, slash + 1);
++    auto relay = relay_controller_routes_.find(prefix);
++    if (relay != relay_controller_routes_.end()) {
++      events = relay->second;
++      peer = events->DirectPeer();
++    } else {
++#ifdef _WIN32
++      if (!managed_host_frontend_) return -1;
++      std::lock_guard mirror_lock(local_host_state_mutex_);
++      if (!mirrored_controllers_.contains(id)) return -1;
++      events = peer_events_;
++      peer = peer_;
++#else
++      return -1;
++#endif
++    }
++  } else if (id.rfind("lan/", 0) == 0) {
++    return -1;
++  } else {
++    events = peer_events_;
++    peer = peer_;
++  }
+   if (!peer || !events || !events->DataAllowed()) return -1;
+   auto callback = events->EnterCallback();
+   if (!callback) return -1;
+@@ -327,6 +364,9 @@ void GuiRuntime::BeginShutdown() {
+   shutdown_report_at_ =
+       std::chrono::steady_clock::now() + std::chrono::seconds(5);
+   if (lan_) lan_->Stop();
++  // Relay listeners own independent transport peers and must be drained
++  // alongside the primary LAN manager during shutdown.
++  StopRelayListeners();
+   CloseAllRemoteSessions();
+   RestoreHostDisplayResolutions(true);
+ }
+diff --git a/apps/desktop/src/gui/runtime/local_host_status.h b/apps/desktop/src/gui/runtime/local_host_status.h
+index 6ef30d3312dc51990d95e1ec630cbf03f342a23d..1c2cda7e93d6c45db0f5ef46a5a955da2b7917e6 100644
+--- a/apps/desktop/src/gui/runtime/local_host_status.h
++++ b/apps/desktop/src/gui/runtime/local_host_status.h
+@@ -17,12 +17,14 @@ struct LocalHostStatus {
+   nlohmann::json values = nlohmann::json::object();
+   bool config_dirty = true;
+   bool identity_dirty = true;
++  bool relay_identities_dirty = true;
+   bool controllers_dirty = true;
+   bool trusted_dirty = true;
+ 
+   void Reset() {
+     values.clear();
+     config_dirty = identity_dirty = controllers_dirty = trusted_dirty = true;
++    relay_identities_dirty = true;
+   }
+ 
+   void Merge(const nlohmann::json& update) {
+@@ -32,6 +34,7 @@ struct LocalHostStatus {
+     };
+     config_dirty |= changed("config");
+     identity_dirty |= changed("identity") || changed("self_hosted");
++    relay_identities_dirty |= changed("relay_identities");
+     controllers_dirty |= changed("controllers");
+     trusted_dirty |= changed("trusted");
+     values.update(update);
+@@ -40,4 +43,4 @@ struct LocalHostStatus {
+ 
+ }  // namespace crossdesk
+ 
+-#endif
+\ No newline at end of file
++#endif
+diff --git a/apps/desktop/src/gui/runtime/peer_data_callbacks.cpp b/apps/desktop/src/gui/runtime/peer_data_callbacks.cpp
+index 35e656fe3354f36c939c822af7fbd43e729f54f0..b3d89032f5de8e908e893581dcedb4b9a76361da 100644
+--- a/apps/desktop/src/gui/runtime/peer_data_callbacks.cpp
++++ b/apps/desktop/src/gui/runtime/peer_data_callbacks.cpp
+@@ -184,7 +184,9 @@ void PeerEventHandler::OnReceiveDataBuffer(
+ 
+   const std::string wire_id = handler->WireId(remote_id);
+   MiniRtcPeerPtr* bound_peer =
+-      handler->IsDirect() ? handler->DirectPeer() : runtime->peer_;
++      (handler->IsDirect() || handler->IsSecondaryRoute())
++          ? handler->DirectPeer()
++          : runtime->peer_;
+   std::string json_str(data, size);
+   if (viewer && source_id == viewer->control_data_label_ &&
+       json_str.find("\"automation_result\"") != std::string::npos) {
+@@ -615,10 +617,16 @@ void PeerEventHandler::OnReceiveDataBuffer(
+           props->video_settings_request_tick_ = SDL_GetTicks();
+           settings.vs = props->video_settings_;
+           const auto message = settings.to_json();
+-          MiniRtcSendReliableDataFrame(
+-              handler->IsDirect() ? handler->DirectPeer() : props->peer_,
++          // Direct sessions can share a host peer across listeners. Keep the
++          // transport's raw wire id at this boundary; the qualified route is
++          // only for runtime/controller bookkeeping and IPC.
++          const auto wire_id = handler->WireId(remote_id);
++          MiniRtcSendReliableDataFrameToPeer(
++              (handler->IsDirect() || handler->IsSecondaryRoute())
++                  ? handler->DirectPeer()
++                  : props->peer_,
+               message.data(), message.size(),
+-              props->control_data_label_.c_str());
++              props->control_data_label_.c_str(), wire_id.data(), wire_id.size());
+         }
+       }
+       // client mode
 diff --git a/apps/desktop/src/gui/runtime/peer_event_handler.cpp b/apps/desktop/src/gui/runtime/peer_event_handler.cpp
-index 8650321b25c79653fa98ab3799487b552a534d7c..40edc7e20ffb4bd63b64ba6774f2d69ba9337e2f 100644
+index 8650321b25c79653fa98ab3799487b552a534d7c..e073400dbbd774dba7e6f8c32e897ab5b1b695f4 100644
 --- a/apps/desktop/src/gui/runtime/peer_event_handler.cpp
 +++ b/apps/desktop/src/gui/runtime/peer_event_handler.cpp
-@@ -112,8 +112,11 @@ void PeerEventHandler::SendClientInfo(MiniRtcPeerPtr* peer,
+@@ -54,11 +54,15 @@ constexpr HostPlatform kClientPlatform = HostPlatform::Unknown;
+ 
+ std::string PeerEventHandler::ConnectionKey(const char* id, size_t size) const {
+   if (auto session = direct_.lock()) return session->key;
+-  return direct_bound_ ? std::string{} : std::string(id, size);
++  if (direct_bound_) return {};
++  const std::string wire(id, size);
++  return route_prefix_.empty() ? wire : route_prefix_ + wire;
+ }
+ 
+ std::string PeerEventHandler::WireId(const std::string& key) const {
+   if (auto session = direct_.lock()) return session->remote_id;
++  if (!route_prefix_.empty() && key.rfind(route_prefix_, 0) == 0)
++    return key.substr(route_prefix_.size());
+   return key;
+ }
+ 
+@@ -112,8 +116,13 @@ void PeerEventHandler::SendClientInfo(MiniRtcPeerPtr* peer,
    }
  }
  
 -PeerEventHandler::PeerEventHandler(GuiRuntime& owner, std::shared_ptr<Thumbnail> incoming_history)
 -    : owner_(owner), incoming_history_(std::move(incoming_history)) {
 +PeerEventHandler::PeerEventHandler(GuiRuntime& owner, std::shared_ptr<Thumbnail> incoming_history,
-+    std::string signaling_host, int signaling_port, std::string identity_namespace)
++    std::string signaling_host, int signaling_port, std::string identity_namespace,
++    std::string route_prefix)
 +    : owner_(owner), signaling_host_(std::move(signaling_host)), signaling_port_(signaling_port),
 +      identity_namespace_(std::move(identity_namespace)),
++      route_prefix_(std::move(route_prefix)),
 +      incoming_history_(std::move(incoming_history)) {
    owner_.transfers_.Connected(this, "");
  }
  
-@@ -639,15 +642,22 @@ void PeerEventHandler::OnNetStatusReport(
+@@ -151,6 +160,9 @@ void PeerEventHandler::OnSignalMessage(const char* message, size_t size,
+     return;
+   }
+   std::string type = j["type"].get<std::string>();
++  // Inbound login challenges go through OnSignalExchange. Presence, join
++  // delivery and password-change replies here belong to an outbound session.
++  if (handler->IsSecondaryRoute()) return;
+ #ifdef _WIN32
+   if (runtime->unattended_host_ && runtime->local_host_ &&
+       (type == "presence" || type == "presence_update" ||
+@@ -262,7 +274,18 @@ void PeerEventHandler::OnSignalStatus(MiniRtcSignalStatus status, const char* us
+   GuiRuntime* runtime = &handler->owner_;
+   if (runtime->config_center_->IsIpDirectOnly()) return;
+ 
++  if (handler->IsSecondaryRoute())
++    handler->secondary_signal_status_.store(status, std::memory_order_relaxed);
++
+   std::string client_id(user_id, user_id_size);
++  if (handler->IsSecondaryRoute()) {
++    if (status == MiniRtcSignalConnected && client_id.size() == 9 &&
++        client_id.find_first_not_of("0123456789") == std::string::npos) {
++      handler->SetDirectTransmissionId(client_id);
++      SendClientInfo(handler->DirectPeer(), client_id);
++    }
++    return;
++  }
+   if (client_id == runtime->client_id_) {
+     runtime->announcements_.SetConnected(status == MiniRtcSignalStatus::MiniRtcSignalConnected);
+     runtime->signal_status_ = status;
+@@ -639,55 +662,35 @@ void PeerEventHandler::OnNetStatusReport(
    GuiRuntime* runtime = &handler->owner_;
  
    if (!handler->IsDirect() && runtime->config_center_->IsIpDirectOnly()) return;
-+  if (!handler->IsDirect() && !handler->signaling_host_.empty()) {
++  if (!handler->IsSecondaryRoute() && !handler->IsDirect() &&
++      !handler->signaling_host_.empty()) {
 +    const bool self_hosted = runtime->config_center_->IsSelfHosted();
 +    const auto host = self_hosted ? runtime->config_center_->GetSignalServerHost()
 +                                  : runtime->config_center_->GetDefaultServerHost();
@@ -2386,35 +3150,135 @@ index 8650321b25c79653fa98ab3799487b552a534d7c..40edc7e20ffb4bd63b64ba6774f2d69b
 -    bool is_self_hosted = runtime->config_center_->IsSelfHosted();
 -
 -    if (is_self_hosted) {
-+    if (!handler->identity_namespace_.empty()) {
-       memset(&runtime->client_id_, 0, sizeof(runtime->client_id_));
-       strncpy(runtime->client_id_, id.c_str(), sizeof(runtime->client_id_) - 1);
-       runtime->client_id_[sizeof(runtime->client_id_) - 1] = '\0';
-@@ -664,7 +674,7 @@ void PeerEventHandler::OnNetStatusReport(
- 
-       LOG_DEBUG("Use self-hosted client id [{}] and save to cache file", id);
- 
+-      memset(&runtime->client_id_, 0, sizeof(runtime->client_id_));
+-      strncpy(runtime->client_id_, id.c_str(), sizeof(runtime->client_id_) - 1);
+-      runtime->client_id_[sizeof(runtime->client_id_) - 1] = '\0';
+-
+-      memset(&runtime->password_saved_, 0, sizeof(runtime->password_saved_));
+-      strncpy(runtime->password_saved_, password.c_str(),
+-              sizeof(runtime->password_saved_) - 1);
+-      runtime->password_saved_[sizeof(runtime->password_saved_) - 1] = '\0';
+-
+-      memset(&runtime->self_hosted_id_, 0, sizeof(runtime->self_hosted_id_));
+-      strncpy(runtime->self_hosted_id_, client_id,
+-              sizeof(runtime->self_hosted_id_) - 1);
+-      runtime->self_hosted_id_[sizeof(runtime->self_hosted_id_) - 1] = '\0';
+-
+-      LOG_DEBUG("Use self-hosted client id [{}] and save to cache file", id);
+-
 -      runtime->settings_.PersistSelfHostedIdentity(client_id);
-+      runtime->settings_.PersistSelfHostedIdentity(client_id, handler->identity_namespace_);
-     } else {
-       memset(&runtime->client_id_, 0, sizeof(runtime->client_id_));
-       strncpy(runtime->client_id_, id.c_str(), sizeof(runtime->client_id_) - 1);
+-    } else {
+-      memset(&runtime->client_id_, 0, sizeof(runtime->client_id_));
+-      strncpy(runtime->client_id_, id.c_str(), sizeof(runtime->client_id_) - 1);
+-      runtime->client_id_[sizeof(runtime->client_id_) - 1] = '\0';
+-
+-      memset(&runtime->password_saved_, 0, sizeof(runtime->password_saved_));
+-      strncpy(runtime->password_saved_, password.c_str(),
+-              sizeof(runtime->password_saved_) - 1);
+-      runtime->password_saved_[sizeof(runtime->password_saved_) - 1] = '\0';
+-
+-      memset(&runtime->client_id_with_password_, 0,
+-             sizeof(runtime->client_id_with_password_));
+-      strncpy(runtime->client_id_with_password_, client_id,
+-              sizeof(runtime->client_id_with_password_) - 1);
+-      runtime
+-          ->client_id_with_password_[sizeof(runtime->client_id_with_password_) -
+-                                     1] = '\0';
+-
+-      LOG_DEBUG("Use client id [{}] and save id into cache file", id);
+-      runtime->settings_.Save();
++    if (handler->IsSecondaryRoute()) handler->SetDirectTransmissionId(id);
++    {
++      std::lock_guard lock(handler->relay_identity_mutex_);
++      if (handler->relay_identity_saved_ != client_id) {
++        const bool saved = handler->IsSecondaryRoute()
++            ? runtime->settings_.PersistRelayIdentity(handler->identity_namespace_, client_id)
++            : runtime->settings_.ApplyHostIdentity(client_id, !handler->identity_namespace_.empty());
++        if (saved) handler->relay_identity_saved_ = client_id;
++      }
+     }
+ #if defined(__linux__) && !defined(__OHOS__)
+-    HeadlessConsole::Instance().SetIdentity(id + "@" + password);
++    if (!handler->IsSecondaryRoute())
++      HeadlessConsole::Instance().SetIdentity(id + "@" + password);
+ #endif
+   }
+ 
 diff --git a/apps/desktop/src/gui/runtime/peer_event_handler.h b/apps/desktop/src/gui/runtime/peer_event_handler.h
-index 81647953f3657b2007d3058e9f53971d78343306..86f9af7663fdebe75d41c0861857f4fcbcf6fd4b 100644
+index 81647953f3657b2007d3058e9f53971d78343306..2df5f416002db7fd1f05918376c79f144a668285 100644
 --- a/apps/desktop/src/gui/runtime/peer_event_handler.h
 +++ b/apps/desktop/src/gui/runtime/peer_event_handler.h
-@@ -30,7 +30,9 @@ struct Session;
+@@ -9,9 +9,11 @@
+ 
+ #include <cstddef>
+ #include <cstdint>
++#include <atomic>
+ #include <memory>
+ #include <mutex>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ #include "features/clipboard/clipboard_text_channels.h"
+@@ -30,7 +32,10 @@ struct Session;
  // Adapts MiniRTC C callbacks to the GUI runtime.
  class PeerEventHandler {
  public:
 -  explicit PeerEventHandler(GuiRuntime &owner, std::shared_ptr<Thumbnail> incoming_history = {});
 +  explicit PeerEventHandler(GuiRuntime &owner, std::shared_ptr<Thumbnail> incoming_history = {},
 +                            std::string signaling_host = {}, int signaling_port = 0,
-+                            std::string identity_namespace = {});
++                            std::string identity_namespace = {},
++                            std::string route_prefix = {});
  
    void BindDirect(const std::shared_ptr<lan::Session>& session) {
      direct_ = session;
-@@ -99,6 +101,11 @@ private:
+@@ -38,6 +43,16 @@ public:
+   }
+   std::string ConnectionKey(const char* id, size_t size) const;
+   std::string WireId(const std::string& key) const;
++  // Secondary relay listeners use a disjoint controller namespace. This keeps
++  // a late callback from a saved endpoint from becoming the primary session.
++  const std::string& RoutePrefix() const { return route_prefix_; }
++  bool IsSecondaryRoute() const { return !route_prefix_.empty(); }
++  MiniRtcSignalStatus SecondarySignalStatus() const {
++    return secondary_signal_status_.load(std::memory_order_relaxed);
++  }
++  const std::string& SignalingHost() const { return signaling_host_; }
++  int SignalingPort() const { return signaling_port_; }
++  const std::string& IdentityNamespace() const { return identity_namespace_; }
+   std::string UnlockChannelBinding() const;
+   bool DataAllowed() const;
+   ClipboardTextChannels& ClipboardText() { return clipboard_text_; }
+@@ -45,10 +60,21 @@ public:
+   bool IsDirect() const { return direct_bound_; }
+   void SetDirectPeer(MiniRtcPeerPtr* peer) { direct_peer_ = peer; }
+   MiniRtcPeerPtr* DirectPeer() const { return direct_peer_; }
++  void SetDirectTransmissionId(const std::string& id) {
++    std::lock_guard lock(relay_identity_mutex_);
++    direct_transmission_id_ = id.substr(0, id.find('@'));
++  }
++  std::string DirectTransmissionId() const {
++    std::lock_guard lock(relay_identity_mutex_);
++    return direct_transmission_id_;
++  }
+   void FlushEarlyData();
+   void ApplyConnectionStatus(MiniRtcConnectionStatus status, const std::string& id,
+                              int64_t connected_at = 0) {
+-    DispatchConnectionStatus(status, id.data(), id.size(), this, connected_at);
++    // Callers pass the public/scoped controller key. Dispatch expects the
++    // transport wire id and applies this handler's route namespace itself.
++    const auto wire = WireId(id);
++    DispatchConnectionStatus(status, wire.data(), wire.size(), this, connected_at);
+   }
+   bool StopAcceptingIfIdle() { return callbacks_.StopAcceptingIfIdle(); }
+   void StopAccepting() { callbacks_.StopAccepting(); }
+@@ -94,12 +120,23 @@ private:
+   std::weak_ptr<lan::Session> direct_;
+   bool direct_bound_ = false;
+   MiniRtcPeerPtr* direct_peer_ = nullptr;
++  std::string direct_transmission_id_;
+   std::mutex early_data_mutex_;
+   std::vector<std::string> early_data_;
    size_t early_data_bytes_ = 0;
  
    GuiRuntime& owner_;
@@ -2423,9 +3287,346 @@ index 81647953f3657b2007d3058e9f53971d78343306..86f9af7663fdebe75d41c0861857f4fc
 +  const std::string signaling_host_;
 +  const int signaling_port_;
 +  const std::string identity_namespace_;
++  const std::string route_prefix_;
    const std::shared_ptr<Thumbnail> incoming_history_;
++  mutable std::mutex relay_identity_mutex_;
++  std::string relay_identity_saved_;
++  std::atomic<MiniRtcSignalStatus> secondary_signal_status_{
++      MiniRtcSignalStatus::MiniRtcSignalClosed};
    DeviceLogin device_login_;
    ClipboardTextChannels clipboard_text_;
+   gui_detail::SessionCallbackGate callbacks_;
+diff --git a/apps/desktop/src/gui/runtime/relay_listener.cpp b/apps/desktop/src/gui/runtime/relay_listener.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..4e57379b6f518e79e1094817e50739b3171faba2
+--- /dev/null
++++ b/apps/desktop/src/gui/runtime/relay_listener.cpp
+@@ -0,0 +1,243 @@
++#include "runtime/relay_listener.h"
++
++#include <algorithm>
++#include <cstring>
++#include <utility>
++#include <vector>
++
++#include "common/scoped_device_identity.h"
++#include "config_center/config_center.h"
++#include "rd_log.h"
++#include "runtime/gui_runtime.h"
++#include "runtime/peer_event_handler.h"
++
++namespace crossdesk {
++int PeerReconnectSignal(MiniRtcPeerPtr*);
++namespace {
++constexpr auto kRetryDelay = std::chrono::seconds(5);
++constexpr auto kReconcileInterval = std::chrono::seconds(1);
++constexpr auto kSignalRetryInterval = std::chrono::minutes(2);
++
++std::string EndpointKey(const std::string& host, int port) {
++  return scoped_device_identity::Key(host, port);
++}
++
++void CopyEndpoint(MiniRtcParams& params, const std::string& host, int port) {
++  std::strncpy(params.signal_server_ip, host.c_str(),
++               sizeof(params.signal_server_ip) - 1);
++  params.signal_server_ip[sizeof(params.signal_server_ip) - 1] = '\0';
++  params.signal_server_port = port;
++}
++}  // namespace
++
++void GuiRuntime::ReconcileRelayListeners() {
++  if (!relay_listeners_) relay_listeners_ = std::make_unique<RelayListenerRegistry>(*this);
++  relay_listeners_->Reconcile();
++}
++
++void GuiRuntime::StopRelayListeners() {
++  relay_listeners_.reset();
++}
++
++void GuiRuntime::InvalidateRelayListeners() {
++  if (relay_listeners_) relay_listeners_->Invalidate();
++}
++
++RelayListenerRegistry::RelayListenerRegistry(GuiRuntime& owner) : owner_(owner) {}
++
++RelayListenerRegistry::~RelayListenerRegistry() { Stop(); }
++
++void RelayListenerRegistry::RetirePrimary(const std::string& host, int port) {
++  const auto found = entries_.find(EndpointKey(host, port));
++  if (found != entries_.end()) {
++    Stop(*found->second);
++    entries_.erase(found);
++  }
++  Invalidate();
++}
++
++void RelayListenerRegistry::Reconcile() {
++  if (stopped_ || owner_.stopping_ || owner_.managed_host_frontend_) return;
++  const auto now = std::chrono::steady_clock::now();
++  if (now < next_reconcile_) return;
++  next_reconcile_ = now + kReconcileInterval;
++  ReconcileNow();
++}
++
++void RelayListenerRegistry::ReconcileNow() {
++  const auto proxy = owner_.config_center_->GetSignalingProxy();
++  const bool allowed = owner_.IdConnectionsAllowed() &&
++                       owner_.config_center_->HasValidSignalingProxy() &&
++                       !owner_.config_center_->IsIpDirectOnly();
++  if (!allowed || proxy != proxy_) {
++    for (auto& [_, entry] : entries_) Stop(*entry);
++    entries_.clear();
++    proxy_ = proxy;
++    if (!allowed) return;
++  }
++  std::map<std::string, SelfHostedProfile> desired;
++  const auto official_key = EndpointKey(owner_.config_center_->GetDefaultServerHost(),
++                                        owner_.config_center_->GetDefaultSignalServerPort());
++  {
++    SelfHostedProfile official;
++    official.id = "public";
++    official.name = "official";
++    official.host = owner_.config_center_->GetDefaultServerHost();
++    official.port = owner_.config_center_->GetDefaultSignalServerPort();
++    desired.emplace(official_key, official);
++  }
++  const auto selected_host = owner_.config_center_->IsSelfHosted()
++                                 ? owner_.config_center_->GetSignalServerHost()
++                                 : owner_.config_center_->GetDefaultServerHost();
++  const auto selected_port = owner_.config_center_->IsSelfHosted()
++                                 ? owner_.config_center_->GetSignalServerPort()
++                                 : owner_.config_center_->GetDefaultSignalServerPort();
++  const auto selected_key = EndpointKey(selected_host, selected_port);
++  for (auto profile : owner_.config_center_->InboundSelfHostedProfiles()) {
++    if (profile.host.empty() || profile.port <= 0) continue;
++    const auto key = EndpointKey(profile.host, profile.port);
++    // The selected endpoint is already owned by the primary peer.
++    if (key == selected_key || key == official_key) continue;
++    desired[key] = std::move(profile);
++  }
++  desired.erase(selected_key);
++
++  for (auto it = entries_.begin(); it != entries_.end();) {
++    if (!desired.contains(it->first)) {
++      Stop(*it->second);
++      it = entries_.erase(it);
++    } else {
++      ++it;
++    }
++  }
++  for (const auto& [endpoint, profile] : desired) {
++    auto found = entries_.find(endpoint);
++    if (found == entries_.end()) {
++      auto entry = std::make_unique<Entry>();
++      entry->profile = profile;
++      entry->canonical = endpoint == official_key ? "public" : endpoint;
++      entry->identity_namespace = endpoint == official_key ? std::string{} : endpoint;
++      entry->route_prefix = "relay/" + entry->canonical + "/";
++      found = entries_.emplace(endpoint, std::move(entry)).first;
++    } else if (!(found->second->profile == profile)) {
++      Stop(*found->second);
++      found->second->profile = profile;
++      found->second->retry_at = {};
++    }
++    auto& entry = *found->second;
++    const auto now = std::chrono::steady_clock::now();
++    if (!entry.peer && !owner_.connection_peer_cleanup_.valid() && now >= entry.retry_at) {
++      Start(entry);
++    } else if (entry.peer && entry.events) {
++      const auto status = entry.events->SecondarySignalStatus();
++      if (status == MiniRtcSignalConnected || entry.events->Login().IdentityRejected() ||
++          status == MiniRtcSignalTlsCertError ||
++          status == MiniRtcSignalReconnecting ||
++          status == MiniRtcSignalServerRestarting) {
++        entry.signal_retry_at = {};
++      } else if (entry.signal_retry_at == std::chrono::steady_clock::time_point{}) {
++        entry.signal_retry_at = now + kSignalRetryInterval;
++      } else if (now >= entry.signal_retry_at) {
++        LOG_INFO("Relay signaling still offline after two minutes; retrying {}",
++                 entry.profile.EndpointText());
++        entry.signal_retry_at = {};
++        PeerReconnectSignal(entry.peer);
++      }
++    }
++  }
++}
++
++void RelayListenerRegistry::Start(Entry& entry) {
++  if (entry.peer || entry.stopping) return;
++  entry.identity.clear();
++  if (!owner_.settings_.LoadRelayIdentity(entry.identity_namespace, entry.identity)) {
++    entry.retry_at = std::chrono::steady_clock::now() + kRetryDelay;
++    return;
++  }
++  entry.events = std::make_shared<PeerEventHandler>(
++      owner_, nullptr, entry.profile.host, entry.profile.port,
++      entry.identity_namespace, entry.route_prefix);
++  entry.params = owner_.params_;
++  entry.params.use_cfg_file = false;
++  CopyEndpoint(entry.params, entry.profile.host, entry.profile.port);
++  entry.params.user_id = entry.identity.c_str();
++  entry.params.user_data = entry.events.get();
++  entry.params.on_receive_video_buffer = nullptr;
++  entry.params.on_receive_video_frame = nullptr;
++  entry.params.on_receive_audio_buffer = PeerEventHandler::OnReceiveAudioBuffer;
++  entry.params.on_receive_data_buffer = PeerEventHandler::OnReceiveDataBuffer;
++  entry.params.on_signal_status = PeerEventHandler::OnSignalStatus;
++  entry.params.on_signal_message = PeerEventHandler::OnSignalMessage;
++  entry.params.on_signal_exchange = PeerEventHandler::OnSignalExchange;
++  entry.params.on_connection_status = PeerEventHandler::OnConnectionStatus;
++  entry.params.on_net_status_report = PeerEventHandler::OnNetStatusReport;
++
++  entry.peer = MiniRtcCreatePeerWithSignalingProxy(
++      &entry.params, owner_.dll_log_path_.c_str(), owner_.preferred_video_codec_,
++      owner_.config_center_->GetSignalingProxy().c_str());
++  if (!entry.peer) {
++    entry.events->Deactivate();
++    entry.events.reset();
++    entry.retry_at = std::chrono::steady_clock::now() + kRetryDelay;
++    return;
++  }
++  if (!entry.profile.ca_certificate.empty() &&
++      MiniRtcSetPeerSignalCertificate(entry.peer, entry.profile.ca_certificate.data(),
++                                     entry.profile.ca_certificate.size()) != 0) {
++    Stop(entry);
++    entry.retry_at = std::chrono::steady_clock::now() + kRetryDelay;
++    return;
++  }
++  if (owner_.unattended_host_ && owner_.devices_.EnsureCaptureReady() != 0) {
++    Stop(entry);
++    entry.retry_at = std::chrono::steady_clock::now() + kRetryDelay;
++    return;
++  }
++  owner_.RegisterStreams(entry.peer,
++                         std::max<size_t>(1, owner_.devices_.display_info_list().size()));
++  entry.events->SetDirectPeer(entry.peer);
++  entry.signal_retry_at = {};
++  entry.events->SetDirectTransmissionId(entry.identity);
++  {
++    std::unique_lock lock(owner_.remote_sessions_mutex_);
++    owner_.relay_controller_routes_[entry.route_prefix] = entry.events;
++  }
++  if (MiniRtcInit(entry.peer) != 0) {
++    Stop(entry);
++    entry.retry_at = std::chrono::steady_clock::now() + kRetryDelay;
++    return;
++  }
++  LOG_INFO("Relay listener started for {}", entry.profile.EndpointText());
++}
++
++void RelayListenerRegistry::Stop(Entry& entry) {
++  if (!entry.peer) {
++    if (entry.events) entry.events->Deactivate();
++    entry.events.reset();
++    return;
++  }
++  entry.stopping = true;
++  if (entry.events) entry.events->StopAccepting();
++  if (entry.events) entry.events->Deactivate();
++  // Remove only this endpoint's admitted controllers before detaching its
++  // route; other relay endpoints and the primary peer remain live.
++  owner_.CloseRelayControllers(entry.route_prefix, entry.events.get());
++  {
++    std::unique_lock lock(owner_.remote_sessions_mutex_);
++    auto found = owner_.relay_controller_routes_.find(entry.route_prefix);
++    if (found != owner_.relay_controller_routes_.end() &&
++        found->second == entry.events)
++      owner_.relay_controller_routes_.erase(found);
++  }
++  MiniRtcDestroyPeer(&entry.peer);
++  entry.events.reset();
++  entry.stopping = false;
++}
++
++void RelayListenerRegistry::Stop() {
++  if (stopped_) return;
++  stopped_ = true;
++  for (auto& [_, entry] : entries_) Stop(*entry);
++  entries_.clear();
++}
++}  // namespace crossdesk
+diff --git a/apps/desktop/src/gui/runtime/relay_listener.h b/apps/desktop/src/gui/runtime/relay_listener.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..b3ccda44c1395a36938e11ef9d371f5e336a0bcb
+--- /dev/null
++++ b/apps/desktop/src/gui/runtime/relay_listener.h
+@@ -0,0 +1,56 @@
++#ifndef CROSSDESK_GUI_RELAY_LISTENER_H_
++#define CROSSDESK_GUI_RELAY_LISTENER_H_
++
++#include <chrono>
++#include <map>
++#include <memory>
++#include <string>
++
++#include <minirtc.h>
++
++#include "config_center/self_hosted_profiles.h"
++
++namespace crossdesk {
++class GuiRuntime;
++class PeerEventHandler;
++
++// Owns the independent inbound signaling peers. It deliberately has no UI
++// state: each entry is keyed by its canonical endpoint and has its own
++// callback owner and identity buffer.
++class RelayListenerRegistry {
++ public:
++  explicit RelayListenerRegistry(GuiRuntime& owner);
++  ~RelayListenerRegistry();
++
++  void Reconcile();
++  void Stop();
++  void RetirePrimary(const std::string& host, int port);
++  void Invalidate() { next_reconcile_ = {}; }
++
++ private:
++  struct Entry {
++    SelfHostedProfile profile;
++    std::string canonical;
++    std::string identity_namespace;
++    std::string route_prefix;
++    std::string identity;
++    std::shared_ptr<PeerEventHandler> events;
++    MiniRtcPeerPtr* peer = nullptr;
++    MiniRtcParams params{};
++    std::chrono::steady_clock::time_point retry_at{};
++    std::chrono::steady_clock::time_point signal_retry_at{};
++    bool stopping = false;
++  };
++
++  void Start(Entry& entry);
++  void Stop(Entry& entry);
++  void ReconcileNow();
++  GuiRuntime& owner_;
++  std::map<std::string, std::unique_ptr<Entry>> entries_;
++  std::chrono::steady_clock::time_point next_reconcile_{};
++  bool stopped_ = false;
++  std::string proxy_;
++};
++}  // namespace crossdesk
++
++#endif
+diff --git a/apps/desktop/src/gui/runtime/unlock_runtime.cpp b/apps/desktop/src/gui/runtime/unlock_runtime.cpp
+index 106297116837015606ddd49b369e255323059dcb..0e4d69d48d3e42283b35300cff880d5f0c9c0669 100644
+--- a/apps/desktop/src/gui/runtime/unlock_runtime.cpp
++++ b/apps/desktop/src/gui/runtime/unlock_runtime.cpp
+@@ -26,6 +26,15 @@ std::string Route(const PeerEventHandler& events, const ConfigCenter& config,
+     if (binding.empty()) throw std::runtime_error("Missing LAN channel binding");
+     return json::array({"lan", binding}).dump();
+   }
++  if (events.IsSecondaryRoute()) {
++    // A relay listener has its own signaling endpoint. Binding the signed
++    // transcript to the selected primary endpoint would allow a receipt from
++    // another listener to be replayed on this route.
++    const auto device = events.DirectTransmissionId();
++    if (device.empty()) throw std::runtime_error("Missing relay device ID");
++    return json::array({"signal", !events.IdentityNamespace().empty(), events.SignalingHost(),
++                        events.SignalingPort(), device}).dump();
++  }
+   const auto [self_hosted, host, port] = GetSignalServerSettings(config);
+   return json::array({"signal", self_hosted, host, port, host_id}).dump();
+ }
 diff --git a/apps/desktop/src/gui/ui/clipboard_file_notification.slint b/apps/desktop/src/gui/ui/clipboard_file_notification.slint
 index 4ceac2c2ce6e814b7d821867099cef04cf9ea8bb..46753c4a975155a917c5ca8903bbef26adf00cb3 100644
 --- a/apps/desktop/src/gui/ui/clipboard_file_notification.slint
@@ -2854,10 +4055,10 @@ index ec51081c59199ad3005742a505ac97e6d9226d49..f2ed1955adcb95a25983ba553bd763cd
      if root.release-welcome-open && root.main-unobstructed: Rectangle {
 diff --git a/apps/desktop/src/gui/ui/self_hosted_profiles_panel.slint b/apps/desktop/src/gui/ui/self_hosted_profiles_panel.slint
 new file mode 100644
-index 0000000000000000000000000000000000000000..674756b91ead74cdd5bd5d2a516be0eea0504133
+index 0000000000000000000000000000000000000000..a5abf2edf22ad99edde0ff09de2b624745d7bab5
 --- /dev/null
 +++ b/apps/desktop/src/gui/ui/self_hosted_profiles_panel.slint
-@@ -0,0 +1,831 @@
+@@ -0,0 +1,901 @@
 +import { SettingsDialog, SettingsButton } from "settings_controls.slint";
 +import { WorkbenchStyle } from "workbench_controls.slint";
 +import { ScrollView } from "std-widgets.slint";
@@ -2899,13 +4100,21 @@ index 0000000000000000000000000000000000000000..674756b91ead74cdd5bd5d2a516be0ee
 +                "本機在目前伺服器的 ID　" + local-id,
 +                "Device ID on this server  " + local-id,
 +                "ID устройства на этом сервере  " + local-id
-+            );
++            ) + "\n" + self.route-mode-hint();
 +        }
 +        return self.tx(
 +            "首次连接时会向当前服务器注册设备 ID。",
 +            "首次連線時會向目前伺服器註冊裝置 ID。",
 +            "The first connection registers a device ID with the current server.",
 +            "При первом подключении ID устройства регистрируется на текущем сервере."
++        ) + "\n" + self.route-mode-hint();
++    }
++    public pure function route-mode-hint() -> string {
++        return self.tx(
++            "默认出站仅用于发起连接；ID 模式可通过所有路由接收入站连接。",
++            "預設出站僅用於發起連線；ID 模式可透過所有路由接收入站連線。",
++            "Default is for outgoing connections; ID mode accepts incoming connections through all routes.",
++            "Маршрут по умолчанию используется для исходящих соединений; режим ID принимает входящие через все маршруты."
 +        );
 +    }
 +    public pure function official-server() -> string {
@@ -2918,13 +4127,13 @@ index 0000000000000000000000000000000000000000..674756b91ead74cdd5bd5d2a516be0ee
 +        return self.tx("自托管 · ", "自託管 · ", "Self-hosted · ", "Свой · ");
 +    }
 +    public pure function active-badge() -> string {
-+        return self.tx("当前使用", "目前使用", "Active", "Активен");
++        return self.tx("默认出站", "預設出站", "Default outgoing", "Исходящий по умолчанию");
 +    }
 +    public pure function selected-badge() -> string {
 +        return self.tx("待启用", "待啟用", "Selected", "Выбран");
 +    }
 +    public pure function use-now() -> string {
-+        return self.tx("切换", "切換", "Switch", "Выбрать");
++        return self.tx("设为默认", "設為預設", "Set default", "По умолчанию");
 +    }
 +    public pure function edit-label() -> string {
 +        return self.tx("编辑", "編輯", "Edit", "Изменить");
@@ -2978,7 +4187,10 @@ index 0000000000000000000000000000000000000000..674756b91ead74cdd5bd5d2a516be0ee
 +    public pure function certificate-import() -> string { return self.tx("导入证书", "匯入憑證", "Import", "Импортировать"); }
 +    public pure function certificate-replace() -> string { return self.tx("替换证书", "取代憑證", "Replace", "Заменить"); }
 +    public pure function certificate-close() -> string { return self.tx("收起", "收起", "Done", "Готово"); }
-+    public pure function manage-actions() -> string { return self.tx("管理", "管理", "Manage", "Управление"); }
++    public pure function credentials-label() -> string { return self.tx("连接信息", "連線資訊", "Connection info", "Данные подключения"); }
++    public pure function credentials-short-label() -> string { return self.tx("详情", "詳情", "Info", "Инфо"); }
++    public pure function credentials-title() -> string { return self.tx("连接信息", "連線資訊", "Connection information", "Данные подключения"); }
++    public pure function credentials-close() -> string { return self.tx("关闭", "關閉", "Close", "Закрыть"); }
 +    public pure function certificate-source-missing() -> string { return self.tx("历史导入，原路径未记录", "歷史匯入，原路徑未記錄", "Imported previously; original path not recorded", "Импортировано ранее; исходный путь не сохранён"); }
 +    public pure function delete-confirm() -> string { return self.tx("确认删除此配置？", "確認刪除此組態？", "Delete this profile?", "Удалить профиль?"); }
 +    public pure function delete-warning() -> string { return self.tx("此操作无法撤销。", "此操作無法復原。", "This cannot be undone.", "Это действие нельзя отменить."); }
@@ -3151,7 +4363,8 @@ index 0000000000000000000000000000000000000000..674756b91ead74cdd5bd5d2a516be0ee
 +    private property <string> draft-port: "9099";
 +    private property <string> certificate-id: "";
 +    private property <string> delete-id: "";
-+    private property <string> actions-id: "";
++    private property <string> credentials-id: "";
++    private property <string> credentials-text: "";
 +
 +    // op: "select-official" | "select" | "save" | "save-and-use" | "delete"
 +    // returns empty string on success, or localized error text on failure.
@@ -3168,7 +4381,8 @@ index 0000000000000000000000000000000000000000..674756b91ead74cdd5bd5d2a516be0ee
 +        root.error = "";
 +        root.certificate-id = "";
 +        root.delete-id = "";
-+        root.actions-id = "";
++        root.credentials-id = "";
++        root.credentials-text = "";
 +        root.editor-open = true;
 +    }
 +
@@ -3185,8 +4399,9 @@ index 0000000000000000000000000000000000000000..674756b91ead74cdd5bd5d2a516be0ee
 +                root.certificate-id = "";
 +                return accept;
 +            }
-+            if event.text == Key.Escape && root.actions-id != "" {
-+                root.actions-id = "";
++            if event.text == Key.Escape && root.credentials-id != "" {
++                root.credentials-id = "";
++                root.credentials-text = "";
 +                return accept;
 +            }
 +            if event.text == Key.Escape {
@@ -3205,7 +4420,6 @@ index 0000000000000000000000000000000000000000..674756b91ead74cdd5bd5d2a516be0ee
 +    dialog := SettingsDialog {
 +        private property <length> scrollbar-gutter: 22px;
 +        private property <length> primary-slot: GalleryStrings.language == 2 ? 84px : 62px;
-+        private property <length> manage-slot: GalleryStrings.language == 2 ? 96px : 64px;
 +        x: (parent.width - self.width) / 2;
 +        y: (parent.height - self.height) / 2;
 +        width: min(660px, parent.width - 32px);
@@ -3262,15 +4476,20 @@ index 0000000000000000000000000000000000000000..674756b91ead74cdd5bd5d2a516be0ee
 +
 +                // Official server row
 +                FlatSurface {
-+                    height: 48px;
++                    height: official-layout.preferred-height;
 +                    background: white;
 +                    outline-color: !root.self-hosted-enabled ? WorkbenchStyle.accent : UiSurface.edge;
 +                    border-radius: UiRadius.control;
-+                    HorizontalLayout {
++                    official-layout := VerticalLayout {
 +                        padding-left: 12px;
 +                        padding-right: 12px;
++                        padding-top: 8px;
++                        padding-bottom: 8px;
 +                        spacing: 8px;
-+                        VerticalLayout {
++                        row-official-header := HorizontalLayout {
++                            horizontal-stretch: 1;
++                            min-width: 0px;
++                            VerticalLayout {
 +                            alignment: center;
 +                            horizontal-stretch: 1;
 +                            Text {
@@ -3280,9 +4499,14 @@ index 0000000000000000000000000000000000000000..674756b91ead74cdd5bd5d2a516be0ee
 +                                color: WorkbenchStyle.text;
 +                                overflow: elide;
 +                            }
++                            }
 +                        }
-+                        if !root.self-hosted-enabled: Rectangle {
-+                            width: dialog.primary-slot;
++                        row-official-actions := HorizontalLayout {
++                            horizontal-stretch: 1;
++                            alignment: center;
++                            spacing: 8px;
++                            if !root.self-hosted-enabled: Rectangle {
++                                width: max(dialog.primary-slot, GalleryStrings.language == 2 ? 92px : 76px);
 +                            height: 22px;
 +                            y: (parent.height - self.height) / 2;
 +                            border-radius: 11px;
@@ -3298,7 +4522,7 @@ index 0000000000000000000000000000000000000000..674756b91ead74cdd5bd5d2a516be0ee
 +                        }
 +                        if root.self-hosted-enabled: SettingsButton {
 +                            y: (parent.height - self.height) / 2;
-+                            width: dialog.primary-slot;
++                            width: max(dialog.primary-slot, GalleryStrings.language == 2 ? 92px : 76px);
 +                            height: 28px;
 +                            text-size: 11px;
 +                            text: CustomPatchStrings.use-now();
@@ -3307,7 +4531,39 @@ index 0000000000000000000000000000000000000000..674756b91ead74cdd5bd5d2a516be0ee
 +                                root.error = root.profile-action("select-official", "", "", "", "");
 +                            }
 +                        }
-+                        Rectangle { width: dialog.manage-slot; }
++                        SettingsButton {
++                            width: max(76px, self.label-width);
++                            height: 28px;
++                            text-size: 10px;
++                            text: dialog.width < 500px ? CustomPatchStrings.credentials-short-label() : CustomPatchStrings.credentials-label();
++                            accessible-label: CustomPatchStrings.credentials-label();
++                            clicked => {
++                                if root.credentials-id == "official" {
++                                    root.credentials-id = "";
++                                    root.credentials-text = "";
++                                } else {
++                                    root.credentials-text = root.profile-action("read-identity", "", "", "", "");
++                                    root.credentials-id = "official";
++                                }
++                            }
++                        }
++                        }
++                    }
++                }
++
++                if root.credentials-id == "official": FlatSurface {
++                    height: official-credentials-layout.preferred-height;
++                    background: #f7f9fd;
++                    outline-color: UiSurface.edge;
++                    border-radius: UiRadius.control;
++                    official-credentials-layout := VerticalLayout {
++                        padding: 10px;
++                        spacing: 6px;
++                        HorizontalLayout {
++                            Text { horizontal-stretch: 1; text: CustomPatchStrings.credentials-title(); font-size: 12px; font-weight: 600; color: WorkbenchStyle.text; }
++                            SettingsButton { width: 52px; height: 22px; text-size: 10px; quiet: true; text: CustomPatchStrings.credentials-close(); clicked => { root.credentials-id = ""; root.credentials-text = ""; } }
++                        }
++                        Text { text: root.credentials-text; font-size: 11px; color: WorkbenchStyle.text; wrap: word-wrap; accessible-role: text; }
 +                    }
 +                }
 +
@@ -3321,15 +4577,21 @@ index 0000000000000000000000000000000000000000..674756b91ead74cdd5bd5d2a516be0ee
 +                for entry in root.profiles: VerticalLayout {
 +                    spacing: 6px;
 +                    FlatSurface {
-+                        height: 58px;
++                        height: profile-layout.preferred-height;
 +                        background: root.self-hosted-enabled && entry.active ? #f7faff : white;
 +                        outline-color: root.self-hosted-enabled && entry.active ? #a5c3f4 : UiSurface.edge;
 +                        border-radius: UiRadius.control;
-+                        HorizontalLayout {
++                        profile-layout := VerticalLayout {
 +                            padding-left: 12px;
 +                            padding-right: 12px;
++                            padding-top: 8px;
++                            padding-bottom: 8px;
 +                            spacing: 8px;
-+                            VerticalLayout {
++                            row-info := HorizontalLayout {
++                                horizontal-stretch: 1;
++                                min-width: 0px;
++                                spacing: 8px;
++                                VerticalLayout {
 +                                horizontal-stretch: 1;
 +                                min-width: 0px;
 +                                alignment: center;
@@ -3393,9 +4655,14 @@ index 0000000000000000000000000000000000000000..674756b91ead74cdd5bd5d2a516be0ee
 +                                    color: WorkbenchStyle.muted;
 +                                    overflow: elide;
 +                                }
++                                }
 +                            }
-+                            Rectangle {
-+                                width: dialog.primary-slot;
++                            row-actions := HorizontalLayout {
++                                horizontal-stretch: 1;
++                                alignment: center;
++                                spacing: 8px;
++                                Rectangle {
++                                width: max(dialog.primary-slot, GalleryStrings.language == 2 ? 92px : 76px);
 +                                if root.self-hosted-enabled && entry.active: Text {
 +                                    text: CustomPatchStrings.active-badge();
 +                                    color: WorkbenchStyle.accent;
@@ -3415,39 +4682,13 @@ index 0000000000000000000000000000000000000000..674756b91ead74cdd5bd5d2a516be0ee
 +                                }
 +                            }
 +                            SettingsButton {
-+                                width: dialog.manage-slot;
++                                width: max(54px, self.label-width);
 +                                height: 28px;
 +                                y: (parent.height - self.height) / 2;
-+                                text: CustomPatchStrings.manage-actions();
-+                                text-size: 11px;
-+                                clicked => {
-+                                    root.error = "";
-+                                    root.editor-open = false;
-+                                    root.certificate-id = "";
-+                                    root.delete-id = "";
-+                                    root.actions-id = root.actions-id == entry.id ? "" : entry.id;
-+                                }
-+                            }
-+                        }
-+                    }
-+
-+                    if root.actions-id == entry.id: FlatSurface {
-+                        height: actions-layout.preferred-height;
-+                        background: #f7f9fd;
-+                        outline-color: UiSurface.edge;
-+                        border-radius: UiRadius.control;
-+                        actions-layout := HorizontalLayout {
-+                            padding: 8px;
-+                            spacing: 8px;
-+                            alignment: end;
-+                            SettingsButton {
-+                                width: max(54px, self.label-width);
-+                                height: 26px;
-+                                text-size: 10px;
 +                                text: CustomPatchStrings.edit-label();
++                                text-size: 10px;
 +                                enabled: root.editable;
 +                                clicked => {
-+                                    root.actions-id = "";
 +                                    root.editing-id = entry.id;
 +                                    root.draft-name = entry.name == entry.endpoint ? "" : entry.name;
 +                                    root.draft-host = entry.host;
@@ -3457,29 +4698,59 @@ index 0000000000000000000000000000000000000000..674756b91ead74cdd5bd5d2a516be0ee
 +                                }
 +                            }
 +                            SettingsButton {
-+                                width: max(72px, self.label-width);
-+                                height: 26px;
-+                                text-size: 10px;
++                                width: max(64px, self.label-width);
++                                height: 28px;
++                                y: (parent.height - self.height) / 2;
 +                                text: CustomPatchStrings.certificate-manage();
++                                text-size: 10px;
 +                                enabled: root.editable;
-+                                clicked => {
-+                                    root.actions-id = "";
-+                                    root.certificate-id = entry.id;
-+                                }
++                                clicked => { root.certificate-id = entry.id; }
 +                            }
 +                            SettingsButton {
 +                                width: max(54px, self.label-width);
-+                                height: 26px;
-+                                text-size: 10px;
++                                height: 28px;
++                                y: (parent.height - self.height) / 2;
 +                                quiet: true;
 +                                destructive: true;
 +                                text: CustomPatchStrings.delete-label();
++                                text-size: 10px;
 +                                enabled: root.editable;
++                                clicked => { root.delete-id = entry.id; }
++                            }
++                            SettingsButton {
++                                width: max(76px, self.label-width);
++                                height: 28px;
++                                y: (parent.height - self.height) / 2;
++                                text: dialog.width < 500px ? CustomPatchStrings.credentials-short-label() : CustomPatchStrings.credentials-label();
++                                text-size: 10px;
++                                accessible-label: CustomPatchStrings.credentials-label();
 +                                clicked => {
-+                                    root.actions-id = "";
-+                                    root.delete-id = entry.id;
++                                    if root.credentials-id == entry.id {
++                                        root.credentials-id = "";
++                                        root.credentials-text = "";
++                                    } else {
++                                        root.credentials-text = root.profile-action("read-identity", entry.id, "", "", "");
++                                        root.credentials-id = entry.id;
++                                    }
 +                                }
 +                            }
++                            }
++                        }
++                    }
++
++                    if root.credentials-id == entry.id: FlatSurface {
++                        height: credentials-layout.preferred-height;
++                        background: #f7f9fd;
++                        outline-color: UiSurface.edge;
++                        border-radius: UiRadius.control;
++                        credentials-layout := VerticalLayout {
++                            padding: 10px;
++                            spacing: 6px;
++                            HorizontalLayout {
++                                Text { horizontal-stretch: 1; text: CustomPatchStrings.credentials-title(); font-size: 12px; font-weight: 600; color: WorkbenchStyle.text; }
++                                SettingsButton { width: 52px; height: 22px; text-size: 10px; quiet: true; text: CustomPatchStrings.credentials-close(); clicked => { root.credentials-id = ""; root.credentials-text = ""; } }
++                            }
++                            Text { text: root.credentials-text; font-size: 11px; color: WorkbenchStyle.text; wrap: word-wrap; accessible-role: text; }
 +                        }
 +                    }
 +
@@ -3690,10 +4961,89 @@ index 0000000000000000000000000000000000000000..674756b91ead74cdd5bd5d2a516be0ee
 +    }
 +}
 diff --git a/apps/desktop/src/platform/windows/gui/application/local_host_application.cpp b/apps/desktop/src/platform/windows/gui/application/local_host_application.cpp
-index e197595e3bba933d0ace6e64673abd1efd714172..c56cc7d13958deccf2df2164e171a85bd756ecab 100644
+index e197595e3bba933d0ace6e64673abd1efd714172..913249e5e602f6cc8bf5dfc3eae05302249fbc4f 100644
 --- a/apps/desktop/src/platform/windows/gui/application/local_host_application.cpp
 +++ b/apps/desktop/src/platform/windows/gui/application/local_host_application.cpp
-@@ -106,6 +106,11 @@ void GuiRuntime::PublishLocalHostStatus() {
+@@ -1,3 +1,4 @@
++#include "common/scoped_device_identity.h"
+ #include "application/gui_application.h"
+ 
+ #include <SDL3/SDL_timer.h>
+@@ -9,6 +10,7 @@
+ 
+ #include "interactive_desktop.h"
+ #include "service_host.h"
++#include "config_center/SimpleIni.h"
+ #include "signal_server_settings.h"
+ #include "localization.h"
+ #include "rd_log.h"
+@@ -24,8 +26,65 @@ TrustedDevices::Device ReadDevice(const Json& message) {
+   return {message.at("key").get<std::string>(), message.at("name").get<std::string>(),
+           message.at("device").get<std::string>()};
+ }
++Json SelfHostedInventory(const ConfigCenter& config) {
++  Json inventory = Json::array();
++  for (const auto& profile : config.InboundSelfHostedProfiles())
++    inventory.push_back({{"id", profile.id}, {"name", profile.name},
++                         {"host", profile.host}, {"port", profile.port},
++                         {"ca_certificate", profile.ca_certificate},
++                         {"ca_certificate_source", profile.ca_certificate_source}});
++  return inventory;
++}
+ }  // namespace
+ 
++// Keep credentials on the authenticated local pipe. The receiver only visits
++// endpoint keys from its own configuration. An existing host registration
++// takes precedence over a desktop's bootstrap copy.
++nlohmann::json GuiRuntime::LocalRelayIdentities() {
++  Json identities = Json::object();
++  const auto collect = [&](const std::string& key) {
++    std::string value;
++    if (settings_.LoadRelayIdentity(key, value) && !value.empty()) identities[key] = value;
++  };
++  collect("");
++  for (const auto& profile : config_center_->InboundSelfHostedProfiles())
++    collect(scoped_device_identity::Key(profile.host, profile.port));
++  return identities;
++}
++
++bool GuiRuntime::SyncLocalRelayIdentities(const Json& identities, bool seed_only) {
++  if (!identities.is_object()) return false;
++  const auto sync = [&](const std::string& key) {
++    const auto received = identities.find(key);
++    if (received == identities.end()) return true;
++    if (!received->is_string()) return false;
++    const auto& value = received->get_ref<const std::string&>();
++    if (!scoped_device_identity::ValidIdentity(value)) return false;
++    std::string current;
++    if (!settings_.LoadRelayIdentity(key, current)) return false;
++    return current == value || (seed_only && !current.empty()) ||
++           settings_.PersistRelayIdentity(key, value);
++  };
++  bool saved = sync("");
++  for (const auto& profile : config_center_->InboundSelfHostedProfiles()) {
++    if (!sync(scoped_device_identity::Key(profile.host, profile.port))) saved = false;
++  }
++  return saved;
++}
++
++void GuiRuntime::SendLocalHostHello() {
++  Json hello{{"op", "hello"}, {"privacy_on_connect", config_center_->IsEnablePrivacyScreen()},
++             {"privacy_display_off", config_center_->GetPrivacyScreenMode() == PrivacyScreenMode::display_off},
++             {"privacy_requested", privacy_.Requested() || config_center_->IsEnablePrivacyScreen()}};
++  const auto path = SelfHostedProfileStore::DefaultPathForConfig(config_center_->GetConfigPath());
++  std::error_code error;
++  SelfHostedProfileStore saved(path);
++  if (std::filesystem::exists(path, error) && saved.Load())
++    hello["self_hosted_inventory"] = SelfHostedInventory(*config_center_);
++  hello["seed_identities"] = LocalRelayIdentities();
++  local_host_->Send(hello);
++}
++
+ bool GuiRuntime::SendLocalHostCommand(Json message) {
+   return local_host_ && local_host_->Send(message);
+ }
+@@ -106,6 +165,11 @@ void GuiRuntime::PublishLocalHostStatus() {
    Json status{{"op", "status"}, {"online", signal_connected_.load()},
        {"server_restarting", signal_status_ == MiniRtcSignalServerRestarting},
        {"identity", settings_.ActiveIdentity()}, {"self_hosted", config_center_->IsSelfHosted()},
@@ -3705,7 +5055,48 @@ index e197595e3bba933d0ace6e64673abd1efd714172..c56cc7d13958deccf2df2164e171a85b
        {"controllers", std::move(controllers)},
        {"capture", screen_capturer_is_started_ && host_capture_tick_ != 0 &&
                    SDL_GetTicks() - host_capture_tick_.load() < 2000},
-@@ -344,12 +349,43 @@ void GuiApplication::TickLocalHost() {
+@@ -122,6 +186,7 @@ void GuiRuntime::PublishLocalHostStatus() {
+   status["ip_cleanup_failed"] = IdPeerCleanupFailed();
+   const bool refresh_profile = local_host_profile_dirty_.exchange(false);
+   if (refresh_profile) {
++    status["relay_identities"] = LocalRelayIdentities();
+     // The GUI reads these fixed log files under its own Windows token.
+     const auto directory = std::filesystem::path(dll_log_path_).u8string();
+     status["diagnostic_log_directory"] = std::string(directory.begin(), directory.end());
+@@ -130,7 +195,7 @@ void GuiRuntime::PublishLocalHostStatus() {
+     if (trusted_devices_)
+       for (const auto& device : trusted_devices_->List()) trusted.push_back(DeviceInfo(device));
+   }
+-  for (const char* field : {"config", "trusted", "controllers"}) {
++  for (const char* field : {"config", "trusted", "controllers", "relay_identities"}) {
+     if (status.contains(field) && local_host_status_.values.contains(field) &&
+         status.at(field) == local_host_status_.values.at(field)) status.erase(field);
+   }
+@@ -238,6 +303,23 @@ void GuiApplication::TickLocalHost() {
+             devices_.SetNativeCursorPolicy(true, true);
+           }
+           if (op == "hello") {
++            if (message.contains("self_hosted_inventory") &&
++                message.at("self_hosted_inventory").is_array()) {
++              CSimpleIniA provisioned;
++              provisioned.SetUnicode(true);
++              std::string contents = config_center_->ExportSharedHostConfig();
++              if (provisioned.LoadData(contents.c_str(), contents.size()) >= 0) {
++                provisioned.SetValue("Settings", "self_hosted_profiles",
++                                     message.at("self_hosted_inventory").dump().c_str());
++                contents.clear();
++                provisioned.Save(contents);
++                bool saved = false;
++                if (config_center_->ApplySharedHostConfig(contents, &saved, false, false) == 0)
++                  PublishSharedIdentity(true);
++              }
++            }
++            if (message.contains("seed_identities"))
++              SyncLocalRelayIdentities(message.at("seed_identities"), true);
+             frontend_auto_display_off_ = message.value("privacy_display_off", false) &&
+                                          message.value("privacy_on_connect", false);
+             devices_.SetNativeCursorPolicy(message.value("privacy_on_connect", true),
+@@ -344,12 +426,43 @@ void GuiApplication::TickLocalHost() {
              local_host_profile_dirty_ = true;
            }
            PublishLocalHostStatus();
@@ -3750,11 +5141,39 @@ index e197595e3bba933d0ace6e64673abd1efd714172..c56cc7d13958deccf2df2164e171a85b
            if (ok && reconnect && HasActiveSession()) {
              config_center_->ApplySharedHostConfig(previous, nullptr, false, true);
              ok = false;
-@@ -504,12 +540,24 @@ void GuiApplication::TickLocalHost() {
+@@ -359,7 +472,9 @@ void GuiApplication::TickLocalHost() {
+                                          message.value("privacy_on_connect", false);
+             devices_.SetNativeCursorPolicy(message.value("privacy_on_connect", true),
+                                            host_cursor_preference_);
+-            ok = PublishSharedIdentity(true);
++            if (message.contains("seed_identities"))
++              ok = SyncLocalRelayIdentities(message.at("seed_identities"), true);
++            ok = PublishSharedIdentity(true) && ok;
+             ApplySettingsFromConfig(reconnect);
+             TickControllerTrust();
+           }
+@@ -427,10 +542,7 @@ void GuiApplication::TickLocalHost() {
+       }
+       if (op == "attached") {
+         LOG_INFO("GUI connected to the persistent host channel");
+-        local_host_->Send({{"op", "hello"},
+-            {"privacy_on_connect", config_center_->IsEnablePrivacyScreen()},
+-            {"privacy_display_off", config_center_->GetPrivacyScreenMode() == PrivacyScreenMode::display_off},
+-            {"privacy_requested", privacy_.Requested() || config_center_->IsEnablePrivacyScreen()}});
++        SendLocalHostHello();
+         if (local_reconnect_on_attach_ && GetTickCount64() < local_reconnect_deadline_)
+           local_reconnect_on_attach_ = !local_host_->Send(
+               {{"op", "reconnect"}, {"request", local_reconnect_request_}});
+@@ -504,12 +616,29 @@ void GuiApplication::TickLocalHost() {
                if (changed) ApplySettingsFromConfig(false);
              }
            }
 -          if (!local_host_status_.config_dirty && local_host_status_.identity_dirty) {
++          if (!local_host_status_.config_dirty && local_host_status_.relay_identities_dirty &&
++              status.contains("relay_identities")) {
++            local_host_status_.relay_identities_dirty =
++                !SyncLocalRelayIdentities(status.at("relay_identities"), false);
++          }
 +          if (!local_host_status_.config_dirty && local_host_status_.identity_dirty &&
 +              status.contains("identity_server") && status["identity_server"].is_object()) {
              // ApplyHostIdentity may activate the identity before a disk write
@@ -3779,7 +5198,7 @@ index e197595e3bba933d0ace6e64673abd1efd714172..c56cc7d13958deccf2df2164e171a85b
          }
          {
 diff --git a/apps/desktop/src/platform/windows/gui/application/unattended_application.cpp b/apps/desktop/src/platform/windows/gui/application/unattended_application.cpp
-index ced72be76ec8695ed835047785d519cd3dae67f1..b722856bdda099b13c08ef8f9d17e642017eb1c9 100644
+index ced72be76ec8695ed835047785d519cd3dae67f1..620714e2cd2d88f2c08eb69d125d9d51e7b91d1f 100644
 --- a/apps/desktop/src/platform/windows/gui/application/unattended_application.cpp
 +++ b/apps/desktop/src/platform/windows/gui/application/unattended_application.cpp
 @@ -43,7 +43,12 @@ int GuiApplication::RunUnattended(void* stop_event, void* heartbeat) {
@@ -3796,11 +5215,47 @@ index ced72be76ec8695ed835047785d519cd3dae67f1..b722856bdda099b13c08ef8f9d17e642
  
    // The transport and device controllers do not need a Slint window, an SDL
    // video driver, a tray icon, or a logged-in user's audio/clipboard session.
+@@ -86,6 +91,7 @@ int GuiApplication::RunUnattended(void* stop_event, void* heartbeat) {
+       next_peer_attempt = now + 3000;
+       if (CreateConnectionPeer() != 0) CloseConnectionPeer();
+     }
++    ReconcileRelayListeners();
+     TickSignalReconnect();
+     TickControllerTrust();
+     // The GUI owns presence/announcement subscriptions on this transport.
+diff --git a/apps/desktop/src/platform/windows/service/service_host.cpp b/apps/desktop/src/platform/windows/service/service_host.cpp
+index d26bca11a1029e322c5a13627065e21fd880db4a..b2ecb40fc6f0d527a515d99f257f57d09401196e 100644
+--- a/apps/desktop/src/platform/windows/service/service_host.cpp
++++ b/apps/desktop/src/platform/windows/service/service_host.cpp
+@@ -2980,8 +2980,8 @@ bool StopCrossDeskService(DWORD timeout_ms) {
+   return false;
+ }
+ 
+-bool UninstallCrossDeskService() {
+-  if (!SetUnattendedEnabled(false)) return false;
++bool UninstallCrossDeskService(bool preserve_unattended_preference) {
++  if (!preserve_unattended_preference && !SetUnattendedEnabled(false)) return false;
+   SC_HANDLE manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
+   if (manager == nullptr) {
+     LOG_ERROR("OpenSCManagerW failed, error={}", GetLastError());
+diff --git a/apps/desktop/src/platform/windows/service/service_host.h b/apps/desktop/src/platform/windows/service/service_host.h
+index b9faf7370ade74bc7423584c5b99fc1113547f4c..b26cf2820beb1909d19d22f378aec65566792f04 100644
+--- a/apps/desktop/src/platform/windows/service/service_host.h
++++ b/apps/desktop/src/platform/windows/service/service_host.h
+@@ -215,7 +215,7 @@ bool InstallCrossDeskService(const std::wstring& binary_path, DWORD start_type);
+ bool SetCrossDeskServiceAutoStart(bool enabled);
+ bool SetCrossDeskServiceStartType(DWORD start_type);
+ bool RepairCrossDeskService(const std::wstring& binary_path);
+-bool UninstallCrossDeskService();
++bool UninstallCrossDeskService(bool preserve_unattended_preference = false);
+ bool StartCrossDeskService();
+ bool StartAndWaitForCrossDeskService();
+ bool StopCrossDeskService(DWORD timeout_ms = 20000);
 diff --git a/apps/desktop/src/platform/windows/service/shared_identity.cpp b/apps/desktop/src/platform/windows/service/shared_identity.cpp
-index 403df1905b3e614d621ae4137a6104bc49960228..345e47ce4226d77a941158f5683f759ab41c5f06 100644
+index 403df1905b3e614d621ae4137a6104bc49960228..dddd1c4a6beb9e63d067a4d916fa9d3187f5d213 100644
 --- a/apps/desktop/src/platform/windows/service/shared_identity.cpp
 +++ b/apps/desktop/src/platform/windows/service/shared_identity.cpp
-@@ -1,14 +1,19 @@
+@@ -1,14 +1,20 @@
 +#include "common/scoped_device_identity.h"
  #include "shared_identity.h"
  
@@ -3813,6 +5268,7 @@ index 403df1905b3e614d621ae4137a6104bc49960228..345e47ce4226d77a941158f5683f759a
  #include <stdexcept>
  #include <system_error>
 +#include <utility>
++#include <vector>
  
  #include "common/credential_cache.h"
 +#include "common/credential_store.h"
@@ -3820,7 +5276,7 @@ index 403df1905b3e614d621ae4137a6104bc49960228..345e47ce4226d77a941158f5683f759a
  #include "private_file.h"
  #include "unattended_config.h"
  
-@@ -132,6 +137,31 @@ credential_cache::CacheV3 ValidateCache(const std::string& bytes, bool allow_unr
+@@ -132,6 +138,58 @@ credential_cache::CacheV3 ValidateCache(const std::string& bytes, bool allow_unr
            "Connect once to obtain a device ID before enabling unattended startup");
    return cache;
  }
@@ -3849,10 +5305,37 @@ index 403df1905b3e614d621ae4137a6104bc49960228..345e47ce4226d77a941158f5683f759a
 +  Require(scoped_device_identity::ValidIdentity(identity.text), "Invalid endpoint identity");
 +  return ScopedIdentity{*key, identity.text};
 +}
++std::vector<ScopedIdentity> ReadScopedIdentities(const std::string& configuration) {
++  CSimpleIniA config;
++  config.SetUnicode(true);
++  Require(config.LoadData(configuration) >= 0, "Invalid shared host configuration");
++  const char* raw = config.GetValue("Settings", "self_hosted_profiles", nullptr);
++  const auto routes = raw ? Json::parse(raw, nullptr, false) : Json();
++  std::vector<ScopedIdentity> result;
++  if (routes.is_array()) {
++    for (const auto& route : routes) {
++      const auto host = route.value("host", std::string{});
++      const int port = route.value("port", 0);
++      Require(!host.empty() && port > 0 && port <= 65535,
++              "Invalid self-hosted route");
++      const auto key = scoped_device_identity::Key(host, port);
++      credential_store::Secret identity;
++      const auto status = scoped_device_identity::Load(key, identity);
++      Require(status != scoped_device_identity::Status::Error,
++              "Cannot read endpoint identity");
++      if (status == scoped_device_identity::Status::Loaded)
++        result.push_back({key, identity.text});
++    }
++  }
++  if (result.empty()) {
++    if (const auto legacy = ReadScopedIdentity(configuration)) result.push_back(*legacy);
++  }
++  return result;
++}
  void PreserveLocalCipher(const std::filesystem::path& directory,
                           credential_cache::CacheV3& destination, bool gui) {
    bool existing = false;
-@@ -195,7 +225,27 @@ Json Snapshot() {
+@@ -195,7 +253,50 @@ Json Snapshot() {
    auto data = Document(UnattendedDataPath() / kSnapshot);
    Require(data.at("version") == 1 && data.at("host_config").is_string(),
            "Unsupported shared identity version");
@@ -3860,6 +5343,29 @@ index 403df1905b3e614d621ae4137a6104bc49960228..345e47ce4226d77a941158f5683f759a
 +  const bool has_identity = data.contains("self_hosted_identity");
 +  const bool has_endpoint_key = data.contains("self_hosted_endpoint_key");
 +  Require(has_identity == has_endpoint_key, "Incomplete endpoint identity");
++  if (data.contains("self_hosted_identities")) {
++    Require(data.at("self_hosted_identities").is_array(),
++            "Invalid endpoint identity inventory");
++    CSimpleIniA host_config;
++    host_config.SetUnicode(true);
++    Require(host_config.LoadData(data.at("host_config").get<std::string>()) >= 0,
++            "Invalid shared host configuration");
++    std::set<std::string> route_keys;
++    const char* routes_raw = host_config.GetValue("Settings", "self_hosted_profiles", nullptr);
++    const auto routes = routes_raw ? Json::parse(routes_raw, nullptr, false) : Json();
++    if (routes.is_array()) for (const auto& route : routes)
++      route_keys.insert(scoped_device_identity::Key(route.value("host", std::string{}),
++                                                     route.value("port", 0)));
++    std::set<std::string> keys;
++    for (const auto& item : data.at("self_hosted_identities")) {
++      Require(item.is_object() && item.at("endpoint_key").is_string() &&
++                  item.at("identity").is_string() &&
++                  scoped_device_identity::ValidIdentity(item.at("identity").get<std::string>()) &&
++                  route_keys.find(item.at("endpoint_key").get<std::string>()) != route_keys.end() &&
++                  keys.insert(item.at("endpoint_key").get<std::string>()).second,
++              "Invalid endpoint identity inventory");
++    }
++  }
 +  const bool has_scoped_identity = has_identity;
 +  const bool initial_registration = data.value("initial_registration", false);
 +  if (initial_registration)
@@ -3881,7 +5387,7 @@ index 403df1905b3e614d621ae4137a6104bc49960228..345e47ce4226d77a941158f5683f759a
    Require(Unhex(data.at("trust_private_key").get<std::string>()).size() == 32,
            "Invalid shared device identity key");
    ValidateTrustedDevices(data.at("trusted_devices"));
-@@ -351,6 +401,20 @@ std::unique_ptr<SharedHostIdentity> SharedHostIdentity::AcquireHost(std::string&
+@@ -351,6 +452,36 @@ std::unique_ptr<SharedHostIdentity> SharedHostIdentity::AcquireHost(std::string&
  void SharedHostIdentity::Import() {
    const auto data = Snapshot();
    lan_bootstrap_ = data.value("lan_bootstrap", false);
@@ -3899,10 +5405,26 @@ index 403df1905b3e614d621ae4137a6104bc49960228..345e47ce4226d77a941158f5683f759a
 +    if (status == scoped_device_identity::Status::Missing || existing.text != value)
 +      imported_identity = std::make_pair(key, value);
 +  }
++  std::vector<std::pair<std::string, std::string>> imported_identities;
++  if (data.contains("self_hosted_identities")) {
++    for (const auto& item : data.at("self_hosted_identities")) {
++      const auto key = item.at("endpoint_key").get<std::string>();
++      const auto value = item.at("identity").get<std::string>();
++      credential_store::Secret existing;
++      const auto status = scoped_device_identity::Load(key, existing);
++      Require(status != scoped_device_identity::Status::Error,
++              "Cannot inspect endpoint identity");
++      Require(status == scoped_device_identity::Status::Missing ||
++                  existing.text.compare(0, 9, value, 0, 9) == 0,
++              "A different device is already registered for this endpoint");
++      if (status == scoped_device_identity::Status::Missing || existing.text != value)
++        imported_identities.emplace_back(key, value);
++    }
++  }
    private_file::EnsureDirectory(cache_, gui_);
    private_file::EnsureDirectory(trusted_);
    Json identity{{"version", 1}};
-@@ -377,10 +441,21 @@ void SharedHostIdentity::Import() {
+@@ -377,10 +508,25 @@ void SharedHostIdentity::Import() {
    private_file::Write(cache_ / "secure_cache_v2.enc",
                        std::string(reinterpret_cast<const char*>(&cache.base), sizeof(cache.base)));
    host_config_ = data.at("host_config").get<std::string>();
@@ -3911,6 +5433,9 @@ index 403df1905b3e614d621ae4137a6104bc49960228..345e47ce4226d77a941158f5683f759a
 +        imported_identity->second),
 +        "Cannot save endpoint identity");
 +  }
++  for (const auto& identity : imported_identities)
++    Require(scoped_device_identity::Save(identity.first, identity.second),
++            "Cannot save endpoint identity");
  }
  
  std::string SharedHostIdentity::SerializeSnapshot(const std::string& configuration) const {
@@ -3918,6 +5443,7 @@ index 403df1905b3e614d621ae4137a6104bc49960228..345e47ce4226d77a941158f5683f759a
 +  Require(!configuration.empty(), "Shared host configuration is missing");
 +  const auto self_hosted = SelfHostedEndpointKey(configuration);
 +  const auto scoped_identity = ReadScopedIdentity(configuration);
++  const auto scoped_identities = ReadScopedIdentities(configuration);
 +  auto cache = ValidateCache(Read(cache_ / "secure_cache_v3.enc"),
 +                             lan_bootstrap_ || self_hosted.has_value());
 +  // An unscoped credential has no proven owner on another account.
@@ -3925,7 +5451,7 @@ index 403df1905b3e614d621ae4137a6104bc49960228..345e47ce4226d77a941158f5683f759a
    std::memset(cache.base.key, 0, sizeof(cache.base.key));
    std::memset(cache.base.iv, 0, sizeof(cache.base.iv));
    cache.checksum = credential_cache::Checksum(&cache, offsetof(credential_cache::CacheV3, checksum));
-@@ -393,9 +468,14 @@ std::string SharedHostIdentity::SerializeSnapshot(const std::string& configurati
+@@ -393,9 +539,20 @@ std::string SharedHostIdentity::SerializeSnapshot(const std::string& configurati
    Require(Unhex(key).size() == 32, "Invalid device identity key");
    const auto devices = PrivateDocument(trusted_ / "devices.json");
    ValidateTrustedDevices(devices);
@@ -3937,6 +5463,12 @@ index 403df1905b3e614d621ae4137a6104bc49960228..345e47ce4226d77a941158f5683f759a
 +  if (scoped_identity) {
 +    snapshot["self_hosted_endpoint_key"] = scoped_identity->key;
 +    snapshot["self_hosted_identity"] = scoped_identity->value;
++  }
++  if (!scoped_identities.empty()) {
++    Json identities = Json::array();
++    for (const auto& identity : scoped_identities)
++      identities.push_back({{"endpoint_key", identity.key}, {"identity", identity.value}});
++    snapshot["self_hosted_identities"] = std::move(identities);
 +  }
    if (lan_bootstrap_) snapshot["lan_bootstrap"] = true;
    const auto contents = snapshot.dump();
@@ -4502,10 +6034,10 @@ index 0000000000000000000000000000000000000000..74d74b279b7a6e316c61a9363879a2b9
 +}  // namespace crossdesk
 diff --git a/apps/desktop/tests/config_center_certificate_test.cpp b/apps/desktop/tests/config_center_certificate_test.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..9986bd80e5eb3e9e18b641e39dc8d73217ae693b
+index 0000000000000000000000000000000000000000..35e32991033aaf91db45ef123a9781496bc72dbe
 --- /dev/null
 +++ b/apps/desktop/tests/config_center_certificate_test.cpp
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,134 @@
 +#ifdef NDEBUG
 +#undef NDEBUG
 +#endif
@@ -4522,6 +6054,7 @@ index 0000000000000000000000000000000000000000..9986bd80e5eb3e9e18b641e39dc8d732
 +#include <nlohmann/json.hpp>
 +
 +#include "config_center/config_center.h"
++#include "config_center/self_hosted_profiles.h"
 +
 +namespace {
 +std::string MakeCertificate() {
@@ -4568,12 +6101,32 @@ index 0000000000000000000000000000000000000000..9986bd80e5eb3e9e18b641e39dc8d732
 +  std::filesystem::create_directories(root);
 +
 +  {
++    crossdesk::SelfHostedProfileStore routes(
++        crossdesk::SelfHostedProfileStore::DefaultPathForConfig(path.string()));
 +    crossdesk::ConfigCenter config(path.string());
 +    CHECK(config.SetServerEndpoint(host, port) == 0);
 +    CHECK(config.SetSelfHosted(true) == 0);
 +    CHECK(config.SetLanguage(crossdesk::ConfigCenter::LANGUAGE::CHINESE) == 0);
 +    CHECK(config.RepairSharedSignalCertificate(host, port, pem) == 0);
 +    CHECK(config.SharedSignalCertificate(host, port) == pem);
++    CHECK(routes.UpsertProfile("", "Primary", host, "443") ==
++          crossdesk::SelfHostedProfileStore::ValidationResult::Ok);
++    CHECK(routes.UpsertProfile("", "Backup", "backup.example.test/ws", "8443") ==
++          crossdesk::SelfHostedProfileStore::ValidationResult::Ok);
++    CHECK(routes.SetProfileCertificate(routes.Profiles().back().id, pem,
++                                       "user-store-backup"));
++    CHECK(routes.SetProfileCertificate(routes.Profiles().front().id, pem,
++                                       "user-store-primary"));
++    const auto inbound = config.InboundSelfHostedProfiles();
++    CHECK(inbound.size() == 2);
++    CHECK(inbound[0].ca_certificate == pem);
++    CHECK(inbound[1].host == "backup.example.test/ws");
++    CHECK(inbound[1].ca_certificate == pem);
++    const auto roundtrip_path = root / "roundtrip.ini";
++    crossdesk::ConfigCenter roundtrip(roundtrip_path.string());
++    CHECK(roundtrip.ApplySharedHostConfig(config.ExportSharedHostConfig()) == 0);
++    const auto provisioned = roundtrip.InboundSelfHostedProfiles();
++    CHECK(provisioned.size() == 2 && provisioned[0].ca_certificate == pem);
 +    CHECK(config.RepairSharedSignalCertificate(host, port, MakeCertificate()) != 0);
 +    CHECK(config.RepairSharedSignalCertificate("other.example.test", port, pem) != 0);
 +    CHECK(config.RepairSharedSignalCertificate(host, port, "not-a-certificate") != 0);
@@ -4589,12 +6142,17 @@ index 0000000000000000000000000000000000000000..9986bd80e5eb3e9e18b641e39dc8d732
 +    CHECK(reloaded.RepairSharedSignalCertificate(host, port, pem) != 0);
 +  }
 +
-+  const auto legacy_path = root / "legacy.ini";
++  const auto legacy_root = root / "legacy";
++  std::filesystem::create_directories(legacy_root);
++  const auto legacy_path = legacy_root / "legacy.ini";
 +  {
 +    crossdesk::ConfigCenter legacy(legacy_path.string());
 +    CHECK(legacy.SetServerEndpoint(host, port) == 0);
 +    CHECK(legacy.SetSelfHosted(true) == 0);
 +    CHECK(legacy.SharedSignalCertificate(host, port).empty());
++    const auto migrated = legacy.InboundSelfHostedProfiles();
++    CHECK(migrated.size() == 1 && migrated.front().host == host &&
++          migrated.front().port == port);
 +    CHECK(legacy.RepairSharedSignalCertificate(host, port, pem) == 0);
 +    CHECK(legacy.SharedSignalCertificate(host, port) == pem);
 +  }
@@ -4614,6 +6172,304 @@ index 0000000000000000000000000000000000000000..9986bd80e5eb3e9e18b641e39dc8d732
 +  std::cout << "config_center_certificate_test: PASS\n";
 +  return 0;
 +}
+diff --git a/apps/desktop/tests/relay_listener_registry_test.py b/apps/desktop/tests/relay_listener_registry_test.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..2a03e8ca72253804474dd7a7cc84b058bf4f97ae
+--- /dev/null
++++ b/apps/desktop/tests/relay_listener_registry_test.py
+@@ -0,0 +1,292 @@
++"""Compile and run the relay-listener registry against deterministic test doubles.
++
++The real relay_listener.cpp is copied into a temporary translation unit.  The
++test doubles expose the same narrow owner/MiniRTC surface used by that file,
++so these checks exercise the production reconciliation and startup code rather
++than duplicating it in Python.
++"""
++from __future__ import annotations
++
++import pathlib
++import shutil
++import subprocess
++import tempfile
++import textwrap
++
++
++ROOT = pathlib.Path(__file__).resolve().parents[3]
++SOURCE = ROOT / "apps/desktop/src/gui/runtime/relay_listener.cpp"
++HEADER = ROOT / "apps/desktop/src/gui/runtime/relay_listener.h"
++
++
++def write(path: pathlib.Path, contents: str) -> None:
++    path.parent.mkdir(parents=True, exist_ok=True)
++    path.write_text(textwrap.dedent(contents), encoding="utf-8")
++
++
++def main() -> int:
++    compiler = shutil.which("g++") or shutil.which("clang++")
++    if not compiler:
++        print("relay_listener_registry_test: SKIP (g++/clang++ unavailable)")
++        return 0
++
++    with tempfile.TemporaryDirectory(prefix="crossdesk-relay-test-") as raw:
++        root = pathlib.Path(raw)
++        (root / "runtime").mkdir()
++        shutil.copy2(SOURCE, root / "runtime/relay_listener.cpp")
++        shutil.copy2(HEADER, root / "runtime/relay_listener.h")
++        write(root / "minirtc.h", r'''
++            #pragma once
++            #include <cstddef>
++            enum MiniRtcSignalStatus { MiniRtcSignalConnecting, MiniRtcSignalConnected,
++              MiniRtcSignalFailed, MiniRtcSignalClosed, MiniRtcSignalReconnecting,
++              MiniRtcSignalServerClosed, MiniRtcSignalTlsCertError,
++              MiniRtcSignalServerRestarting };
++            struct MiniRtcPeer {};
++            using MiniRtcPeerPtr = MiniRtcPeer;
++            struct MiniRtcParams {
++              char signal_server_ip[256]{};
++              int signal_server_port = 0;
++              bool use_cfg_file = true;
++              const char* user_id = nullptr;
++              void* user_data = nullptr;
++              void* on_receive_video_buffer = nullptr;
++              void* on_receive_video_frame = nullptr;
++              void* on_receive_audio_buffer = nullptr;
++              void* on_receive_data_buffer = nullptr;
++              void* on_signal_status = nullptr;
++              void* on_signal_message = nullptr;
++              void* on_signal_exchange = nullptr;
++              void* on_connection_status = nullptr;
++              void* on_net_status_report = nullptr;
++            };
++            extern int g_create_count;
++            extern int g_init_count;
++            extern int g_destroy_count;
++            extern int g_fail_port;
++            extern int g_cert_count;
++            extern const MiniRtcParams* g_last_params;
++            extern std::string g_last_cert;
++            MiniRtcPeerPtr* MiniRtcCreatePeerWithSignalingProxy(
++                MiniRtcParams*, const char*, int, const char*);
++            int MiniRtcSetPeerSignalCertificate(MiniRtcPeerPtr*, const void*, size_t);
++            int MiniRtcInit(MiniRtcPeerPtr*);
++            void MiniRtcDestroyPeer(MiniRtcPeerPtr**);
++            namespace crossdesk { int PeerReconnectSignal(MiniRtcPeerPtr*); }
++        ''')
++        write(root / "config_center/self_hosted_profiles.h", r'''
++            #pragma once
++            #include <string>
++            #include <vector>
++            #include <vector>
++            namespace crossdesk {
++            struct SelfHostedProfile {
++              std::string id, name, host;
++              int port = 0;
++              std::string ca_certificate, ca_certificate_source;
++              std::string EndpointText() const { return host + ":" + std::to_string(port); }
++              bool operator==(const SelfHostedProfile& o) const {
++                return id == o.id && name == o.name && host == o.host && port == o.port &&
++                       ca_certificate == o.ca_certificate && ca_certificate_source == o.ca_certificate_source;
++              }
++            };
++            }
++        ''')
++        write(root / "common/scoped_device_identity.h", r'''
++            #pragma once
++            #include <string>
++            namespace crossdesk::scoped_device_identity {
++            inline std::string Key(const std::string& host, int port) {
++              std::string out = host;
++              for (char& c : out) if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
++              return out + ":" + std::to_string(port);
++            }
++            }
++        ''')
++        write(root / "config_center/config_center.h", "#pragma once\n")
++        write(root / "rd_log.h", r'''
++            #pragma once
++            #define LOG_INFO(...) do {} while (false)
++        ''')
++        write(root / "runtime/peer_event_handler.h", r'''
++            #pragma once
++            #include <string>
++            #include <memory>
++            #include "minirtc.h"
++            namespace crossdesk {
++            class GuiRuntime;
++            class PeerEventHandler {
++             public:
++              PeerEventHandler(GuiRuntime&, void*, std::string host, int port,
++                               std::string ns, std::string prefix)
++                  : host_(std::move(host)), port_(port), prefix_(std::move(prefix)) {}
++              void Deactivate() { active = false; }
++              void StopAccepting() {}
++              void SetDirectPeer(MiniRtcPeerPtr*) {}
++              void SetDirectTransmissionId(const std::string& id) { direct_id = id.substr(0, id.find('@')); }
++              MiniRtcSignalStatus SecondarySignalStatus() const { return MiniRtcSignalConnected; }
++              struct LoginState { bool IdentityRejected() const { return false; } };
++              LoginState Login() const { return {}; }
++              std::string ConnectionKey(const char* id, size_t size) const { return prefix_ + std::string(id, size); }
++              std::string WireId(const std::string& key) const {
++                return key.rfind(prefix_, 0) == 0 ? key.substr(prefix_.size()) : key;
++              }
++              static void* OnReceiveAudioBuffer;
++              static void* OnReceiveDataBuffer;
++              static void* OnSignalStatus;
++              static void* OnSignalMessage;
++              static void* OnSignalExchange;
++              static void* OnConnectionStatus;
++              static void* OnNetStatusReport;
++              bool active = true; std::string direct_id; LoginState login;
++              std::string host_; int port_; std::string prefix_;
++            };
++            }
++        ''')
++        write(root / "runtime/gui_runtime.h", r'''
++            #pragma once
++            #include <map>
++            #include <memory>
++            #include <mutex>
++            #include <future>
++            #include <string>
++            #include <vector>
++            #include "minirtc.h"
++            #include "config_center/self_hosted_profiles.h"
++            #include "runtime/peer_event_handler.h"
++            namespace crossdesk {
++            struct Settings { std::map<std::string, std::string> ids;
++              bool LoadRelayIdentity(const std::string& ns, std::string& out) {
++                auto it = ids.find(ns); if (it == ids.end()) return false; out = it->second; return true;
++              }
++            };
++            struct Config { bool allowed = true, valid = true, ip_only = false, self_hosted = true;
++              std::string default_host = "official.test", selected_host = "primary.test", proxy = "proxy.test";
++              int default_port = 443, selected_port = 8443;
++              std::vector<SelfHostedProfile> profiles;
++              bool HasValidSignalingProxy() const { return valid; }
++              bool IsIpDirectOnly() const { return ip_only; }
++              bool IsSelfHosted() const { return self_hosted; }
++              std::string GetDefaultServerHost() const { return default_host; }
++              int GetDefaultSignalServerPort() const { return default_port; }
++              std::string GetSignalServerHost() const { return selected_host; }
++              int GetSignalServerPort() const { return selected_port; }
++              std::string GetSignalingProxy() const { return proxy; }
++              std::vector<SelfHostedProfile> InboundSelfHostedProfiles() const { return profiles; }
++            };
++            struct Devices { int EnsureCaptureReady() const { return 0; } struct Info {}; std::vector<Info> display_info_list() const { return {{}}; } };
++            class GuiRuntime {
++              friend class RelayListenerRegistry;
++             public:
++              void ReconcileRelayListeners(); void StopRelayListeners(); void InvalidateRelayListeners();
++              void CloseRelayControllers(const std::string&, PeerEventHandler*) {}
++              bool IdConnectionsAllowed() const { return !config_storage_.ip_only; }
++              void RegisterStreams(MiniRtcPeerPtr*, size_t) {}
++              bool stopping_ = false, managed_host_frontend_ = false;
++              bool unattended_host_ = false;
++              Settings settings_; Config config_storage_; Config* config_center_ = &config_storage_;
++              Devices devices_; std::string dll_log_path_; int preferred_video_codec_ = 0;
++              MiniRtcParams params_{};
++              std::shared_future<void> connection_peer_cleanup_;
++              std::mutex remote_sessions_mutex_;
++              std::map<std::string, std::shared_ptr<PeerEventHandler>> relay_controller_routes_;
++              std::unique_ptr<RelayListenerRegistry> relay_listeners_;
++            };
++            }
++        ''')
++        write(root / "main.cpp", r'''
++            #include <cassert>
++            #include <iostream>
++            #include <map>
++            #include <string>
++            #include "runtime/relay_listener.h"
++            #include "runtime/gui_runtime.h"
++            int g_create_count = 0, g_init_count = 0, g_destroy_count = 0, g_fail_port = -1, g_cert_count = 0;
++            const MiniRtcParams* g_last_params = nullptr; std::string g_last_cert;
++            static std::vector<std::string> g_ids;
++            static std::string g_last_proxy;
++            static std::map<MiniRtcPeerPtr*, int> peers;
++            static int g_next_id = 1;
++            MiniRtcPeerPtr* MiniRtcCreatePeerWithSignalingProxy(MiniRtcParams* p, const char*, int, const char* proxy) {
++              ++g_create_count; g_last_params = p; g_last_proxy = proxy ? proxy : ""; g_ids.emplace_back(p->user_id ? p->user_id : "");
++              if (p->signal_server_port == g_fail_port) return nullptr;
++              auto* peer = new MiniRtcPeer; peers[peer] = g_next_id++; return peer;
++            }
++            int MiniRtcSetPeerSignalCertificate(MiniRtcPeerPtr*, const void* p, size_t n) { ++g_cert_count; g_last_cert.assign((const char*)p, n); return 0; }
++            int MiniRtcInit(MiniRtcPeerPtr*) { ++g_init_count; return 0; }
++            void MiniRtcDestroyPeer(MiniRtcPeerPtr** p) { ++g_destroy_count; peers.erase(*p); delete *p; *p = nullptr; }
++            int crossdesk::PeerReconnectSignal(MiniRtcPeerPtr*) { return 0; }
++            void* crossdesk::PeerEventHandler::OnReceiveAudioBuffer = nullptr;
++            void* crossdesk::PeerEventHandler::OnReceiveDataBuffer = nullptr;
++            void* crossdesk::PeerEventHandler::OnSignalStatus = nullptr;
++            void* crossdesk::PeerEventHandler::OnSignalMessage = nullptr;
++            void* crossdesk::PeerEventHandler::OnSignalExchange = nullptr;
++            void* crossdesk::PeerEventHandler::OnConnectionStatus = nullptr;
++            void* crossdesk::PeerEventHandler::OnNetStatusReport = nullptr;
++            int main() {
++              using crossdesk::GuiRuntime; using crossdesk::SelfHostedProfile;
++              GuiRuntime owner;
++              owner.settings_.ids = {{"", "official-id"}, {"secondary.test:9443", "secondary-id"}, {"public.test:9663", "reserved-public-id"}, {"tertiary.test:9553", "tertiary-id"}};
++              owner.config_storage_.profiles = {
++                {"secondary", "secondary", "secondary.test", 9443, "SECONDARY-CERT", {}},
++                {"public", "reserved-public", "public.test", 9663, "RESERVED-PUBLIC-CERT", {}}};
++              owner.config_storage_.self_hosted = true;
++              crossdesk::RelayListenerRegistry registry(owner);
++              registry.Reconcile();
++              assert(g_create_count == 3 && g_init_count == 3);
++              assert(owner.relay_controller_routes_.size() == 3);
++              assert(owner.relay_controller_routes_.count("relay/public/"));
++              assert(owner.relay_controller_routes_.count("relay/secondary.test:9443/"));
++              assert(owner.relay_controller_routes_.count("relay/public.test:9663/"));
++              auto secondary = owner.relay_controller_routes_.at("relay/secondary.test:9443/");
++              auto reserved = owner.relay_controller_routes_.at("relay/public.test:9663/");
++              const std::string same_controller = "424242@fixture";
++              const auto secondary_key = secondary->ConnectionKey(same_controller.data(), same_controller.size());
++              const auto reserved_key = reserved->ConnectionKey(same_controller.data(), same_controller.size());
++              assert(secondary_key != reserved_key &&
++                     secondary->WireId(secondary_key) == same_controller &&
++                     reserved->WireId(reserved_key) == same_controller);
++              assert(secondary->direct_id == "secondary-id" && reserved->direct_id == "reserved-public-id");
++              assert(g_last_params && std::string(g_last_params->user_id) == "secondary-id");
++              assert(g_ids.size() == 3 && g_ids[1] == "reserved-public-id");
++              assert(g_cert_count == 2 && g_last_cert == "SECONDARY-CERT");
++              owner.config_storage_.proxy = "proxy-2.test";
++              registry.Invalidate(); registry.Reconcile();
++              assert(g_destroy_count == 3 && g_create_count == 6 &&
++                     g_last_proxy == "proxy-2.test" && owner.relay_controller_routes_.size() == 3);
++              owner.config_storage_.selected_host = "secondary.test";
++              owner.config_storage_.selected_port = 9443;
++              registry.Invalidate(); registry.Reconcile();
++              assert(g_destroy_count == 4 && owner.relay_controller_routes_.size() == 2);
++              assert(!owner.relay_controller_routes_.count("relay/secondary.test:9443/"));
++              owner.config_storage_.profiles.erase(owner.config_storage_.profiles.begin() + 1);
++              registry.Invalidate(); registry.Reconcile();
++              assert(g_destroy_count == 5 && owner.relay_controller_routes_.size() == 1);
++              g_fail_port = 9553;
++              owner.config_storage_.profiles.push_back({"tertiary", "tertiary", "tertiary.test", 9553, "TERTIARY-CERT", {}});
++              registry.Invalidate(); registry.Reconcile();
++              assert(g_create_count == 7 && owner.relay_controller_routes_.size() == 1);
++              assert(g_last_params && std::string(g_last_params->user_id) == "tertiary-id");
++              owner.config_storage_.ip_only = true;
++              registry.Invalidate(); registry.Reconcile();
++              assert(g_destroy_count == 6 && owner.relay_controller_routes_.empty());
++              std::cout << "relay_listener_registry_test: PASS official+saved routes, binding, removal, retry, ip-direct-only\n";
++            }
++        ''')
++        output = root / "relay_listener_registry_test.exe"
++        compile = subprocess.run(
++            [compiler, "-std=c++20", "-pthread", "-I", str(root), str(root / "main.cpp"),
++             str(root / "runtime/relay_listener.cpp"), "-o", str(output)],
++            capture_output=True, text=True,
++        )
++        if compile.returncode:
++            print(compile.stderr, end="")
++            return compile.returncode
++        run = subprocess.run([str(output)], capture_output=True, text=True)
++        print(run.stdout, end="")
++        print(run.stderr, end="")
++        return run.returncode
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
 diff --git a/apps/desktop/tests/slint_ui_smoke_test.cpp b/apps/desktop/tests/slint_ui_smoke_test.cpp
 index 3b39e47f27a00641849cb66799cb0592a8a646a5..93ae98dc4b1cd569e5a830cdf344ad80210773fb 100644
 --- a/apps/desktop/tests/slint_ui_smoke_test.cpp
@@ -5118,6 +6974,41 @@ index 0000000000000000000000000000000000000000..62294b90ed9def483c2e147db0108c11
 +    return 1;
 +  }
 +}
+diff --git a/apps/desktop/tests/windows_installer_data_policy_test.py b/apps/desktop/tests/windows_installer_data_policy_test.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..bea4ba37a57726e2972cb3c76fcb026e05fe9d63
+--- /dev/null
++++ b/apps/desktop/tests/windows_installer_data_policy_test.py
+@@ -0,0 +1,29 @@
++"""Regression checks for Windows uninstall data retention.
++
++This is a source-level test because NSIS is not available on the normal test
++platform. It protects the user-visible uninstall/reinstall contract without
++touching the registry or a real CrossDesk profile.
++"""
++import pathlib
++import unittest
++
++
++ROOT = pathlib.Path(__file__).resolve().parents[3]
++SCRIPT = ROOT / "apps/desktop/scripts/windows/nsis_script.nsi"
++
++
++class InstallerDataPolicyTest(unittest.TestCase):
++    def test_uninstall_keeps_preference_until_explicit_purge(self):
++        script = SCRIPT.read_text(encoding="utf-8")
++        key_delete = 'DeleteRegKey HKLM "Software\\CrossDesk\\Unattended"'
++        self.assertEqual(script.count(key_delete), 1)
++        purge = script.index('${If} $PurgeLocalData == ${BST_CHECKED}')
++        delete = script.index(key_delete)
++        unregister = script.index('Function un.UnregisterInstalledService')
++        self.assertLess(purge, delete)
++        self.assertLess(delete, unregister)
++        self.assertIn('--service-uninstall-keep-preferences', script[unregister:])
++
++
++if __name__ == "__main__":
++    unittest.main()
 diff --git a/apps/desktop/xmake/targets.lua b/apps/desktop/xmake/targets.lua
 index 25863bad309fc02ce6a9ae2cb11e3d2fff4d5230..0ecca9f1ea90501f145f83d3c21712d008aabde8 100644
 --- a/apps/desktop/xmake/targets.lua

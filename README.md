@@ -1,6 +1,8 @@
 # CrossDesk 定制补丁
 
-补丁版本 **SP 1.0.4**。桌面端每次启动时都会在后台检查 GitHub Releases 上的 SP 更新。发现适用的新版本时，可在客户端确认安装。安装前会验证 Ed25519 签名、安装包大小和 SHA-256。SP 1.0.3 及更早版本首次升级需要手动安装。请从 [GitHub Releases](https://github.com/eigenweltWu/patch-Crossdesk/releases/latest) 选择对应平台的安装包。
+补丁版本 **SP 1.0.5**。桌面端每次启动时都会在后台检查 GitHub Releases 上的 SP 更新。发现适用的新版本时，可在客户端确认安装。安装前会验证 Ed25519 签名、安装包大小和 SHA-256。SP 1.0.3 及更早版本首次升级需要手动安装。请从 [GitHub Releases](https://github.com/eigenweltWu/patch-Crossdesk/releases/latest) 选择对应平台的安装包。
+
+在 ID 连接模式下，桌面端同时向官方服务器和所有已保存的自托管端点注册。默认路线用于发起连接。在自托管列表中点某条路线的“连接信息”可以查看该服务器分配的设备 ID 和密码。证书、编辑与删除操作直接显示在每条路线旁。Windows 正常卸载保留无人值守设置和设备身份，卸载时勾选清除本地数据会删除身份。
 
 Windows 无人值守服务使用当前信令端点绑定的证书。升级时，桌面端可用已保存的证书修复旧版后台配置里的空绑定。桌面端按信令服务器分别保存设备 ID 和连接密码，切回原服务器时恢复对应身份。补丁基于官方 `dev` 提交 `a03fd3ff`，对应 `v1.7.9-14-ga03fd3ff`。桌面端保留官方基础版本，独立比较 SP 版本。自动化工具可以读取 [sp-version.json](sp-version.json) 的 `sp_version`、`upstream_commit` 和 `minirtc_commit`，也可以执行 `python3 apply_patch.py --version`。
 
@@ -16,7 +18,7 @@ Windows 无人值守服务使用当前信令端点绑定的证书。升级时，
 
 ## 安装和升级
 
-从官方源码目录旁边执行以下命令。Windows 可以使用 `python` 或对应的 `apply_patch.ps1`。已应用原无版本补丁的工作区可直接升级。SP 1.0.0、1.0.1、1.0.2 和 1.0.3 的工作区均可直接升级。脚本使用对应版本的补丁计算迁移差异。
+从官方源码目录旁边执行以下命令。Windows 可以使用 `python` 或对应的 `apply_patch.ps1`。已应用原无版本补丁的工作区可直接升级。SP 1.0.0、1.0.1、1.0.2、1.0.3 和 1.0.4 的工作区均可直接升级。脚本使用对应版本的补丁计算迁移差异。
 
 ~~~sh
 git -C crossdesk submodule update --init --recursive

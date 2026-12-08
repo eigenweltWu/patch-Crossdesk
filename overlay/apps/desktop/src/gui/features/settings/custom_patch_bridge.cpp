@@ -51,9 +51,10 @@ void CustomPatchBridge::Initialize(ConfigCenter& config) {
     last_signature_.clear();
     return;
   }
-  store_.SyncWithConfiguredEndpoint(config.GetSignalServerHost(),
-                                    config.GetSignalServerPort(),
-                                    config.IsSelfHosted());
+  if (!exists || config.IsSelfHosted())
+    store_.SyncWithConfiguredEndpoint(config.GetSignalServerHost(),
+                                      config.GetSignalServerPort(),
+                                      config.IsSelfHosted());
   if (const auto* active = store_.ActiveProfile()) {
     if (config.GetSignalServerHost().empty() ||
         config.GetSignalServerPort() <= 0) {
@@ -274,6 +275,8 @@ slint::SharedString CustomPatchBridge::HandleProfileAction(
     }
     last_signature_.clear();
     if (hooks.sync_ui_draft) hooks.sync_ui_draft();
+    if (hooks.publish_inventory && !hooks.publish_inventory())
+      return ToShared(localization::self_hosted_save_failed[lang]);
     return {};
   }
 
@@ -300,6 +303,8 @@ slint::SharedString CustomPatchBridge::HandleProfileAction(
     }
     last_signature_.clear();
     if (hooks.sync_ui_draft) hooks.sync_ui_draft();
+    if (hooks.publish_inventory && !hooks.publish_inventory())
+      return ToShared(localization::self_hosted_save_failed[lang]);
     return {};
   }
 

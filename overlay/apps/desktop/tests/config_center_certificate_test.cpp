@@ -14,6 +14,7 @@
 #include <nlohmann/json.hpp>
 
 #include "config_center/config_center.h"
+#include "config_center/self_hosted_profiles.h"
 
 namespace {
 std::string MakeCertificate() {
@@ -60,12 +61,32 @@ int main() {
   std::filesystem::create_directories(root);
 
   {
+    crossdesk::SelfHostedProfileStore routes(
+        crossdesk::SelfHostedProfileStore::DefaultPathForConfig(path.string()));
     crossdesk::ConfigCenter config(path.string());
     CHECK(config.SetServerEndpoint(host, port) == 0);
     CHECK(config.SetSelfHosted(true) == 0);
     CHECK(config.SetLanguage(crossdesk::ConfigCenter::LANGUAGE::CHINESE) == 0);
     CHECK(config.RepairSharedSignalCertificate(host, port, pem) == 0);
     CHECK(config.SharedSignalCertificate(host, port) == pem);
+    CHECK(routes.UpsertProfile("", "Primary", host, "443") ==
+          crossdesk::SelfHostedProfileStore::ValidationResult::Ok);
+    CHECK(routes.UpsertProfile("", "Backup", "backup.example.test/ws", "8443") ==
+          crossdesk::SelfHostedProfileStore::ValidationResult::Ok);
+    CHECK(routes.SetProfileCertificate(routes.Profiles().back().id, pem,
+                                       "user-store-backup"));
+    CHECK(routes.SetProfileCertificate(routes.Profiles().front().id, pem,
+                                       "user-store-primary"));
+    const auto inbound = config.InboundSelfHostedProfiles();
+    CHECK(inbound.size() == 2);
+    CHECK(inbound[0].ca_certificate == pem);
+    CHECK(inbound[1].host == "backup.example.test/ws");
+    CHECK(inbound[1].ca_certificate == pem);
+    const auto roundtrip_path = root / "roundtrip.ini";
+    crossdesk::ConfigCenter roundtrip(roundtrip_path.string());
+    CHECK(roundtrip.ApplySharedHostConfig(config.ExportSharedHostConfig()) == 0);
+    const auto provisioned = roundtrip.InboundSelfHostedProfiles();
+    CHECK(provisioned.size() == 2 && provisioned[0].ca_certificate == pem);
     CHECK(config.RepairSharedSignalCertificate(host, port, MakeCertificate()) != 0);
     CHECK(config.RepairSharedSignalCertificate("other.example.test", port, pem) != 0);
     CHECK(config.RepairSharedSignalCertificate(host, port, "not-a-certificate") != 0);
@@ -81,12 +102,17 @@ int main() {
     CHECK(reloaded.RepairSharedSignalCertificate(host, port, pem) != 0);
   }
 
-  const auto legacy_path = root / "legacy.ini";
+  const auto legacy_root = root / "legacy";
+  std::filesystem::create_directories(legacy_root);
+  const auto legacy_path = legacy_root / "legacy.ini";
   {
     crossdesk::ConfigCenter legacy(legacy_path.string());
     CHECK(legacy.SetServerEndpoint(host, port) == 0);
     CHECK(legacy.SetSelfHosted(true) == 0);
     CHECK(legacy.SharedSignalCertificate(host, port).empty());
+    const auto migrated = legacy.InboundSelfHostedProfiles();
+    CHECK(migrated.size() == 1 && migrated.front().host == host &&
+          migrated.front().port == port);
     CHECK(legacy.RepairSharedSignalCertificate(host, port, pem) == 0);
     CHECK(legacy.SharedSignalCertificate(host, port) == pem);
   }

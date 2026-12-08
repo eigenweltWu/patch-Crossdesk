@@ -25,6 +25,7 @@ class CustomPatchBridge {
     std::function<bool()> is_switching_busy;
     std::function<bool()> publish_and_apply;
     std::function<void()> sync_ui_draft;
+    std::function<bool()> publish_inventory;
   };
 
   CustomPatchBridge();
