@@ -18,7 +18,10 @@ OVERLAY = BUNDLE / "overlay"
 FULL = BUNDLE / "crossdesk-multi-selfhosted-and-transfer-close.patch"
 HOOKS = BUNDLE / "hooks.patch"
 LEGACY = BUNDLE / "legacy/unversioned.patch"
-PREVIOUS = BUNDLE / "legacy/sp-1.0.0.patch"
+PREDECESSORS = (
+    BUNDLE / "legacy/sp-1.0.1.patch",
+    BUNDLE / "legacy/sp-1.0.0.patch",
+)
 MANIFEST = BUNDLE / "sp-version.json"
 RTC = "deps/submodules/minirtc"
 RTC_PATCH = "deps/patches/crossdesk-sp-minirtc.patch"
@@ -104,13 +107,16 @@ def compatible_delta(repo, patch, reverse):
     return repo, delta, False
 
 
-def plan(repo, patch, revert, legacy=None, previous=None):
+def plan(repo, patch, revert, legacy=None, previous=()):
     if can_apply(repo, patch, not revert):
         return repo, b"", False
-    if not revert and previous and can_apply(repo, previous, True):
-        # Upgrade the last released SP from its verified patch tree to this one.
-        patch = merged_delta(repo, previous, patch)
-        return compatible_delta(repo, patch, False)
+    if not revert:
+        # Upgrade any released SP from its verified patch tree to this one.
+        predecessors = (previous,) if isinstance(previous, bytes) else previous
+        for predecessor in predecessors:
+            if predecessor and can_apply(repo, predecessor, True):
+                patch = merged_delta(repo, predecessor, patch)
+                return compatible_delta(repo, patch, False)
     if legacy and can_apply(repo, legacy, True):
         if revert:
             return repo, legacy, True
@@ -128,7 +134,7 @@ def run(repo, check, revert):
     if manifest["sp_version"] != read_version(OVERLAY / VERSION_HEADER):
         raise ValueError("SP manifest and compiled version disagree")
     steps = [plan(repo, FULL.read_bytes(), revert, LEGACY.read_bytes(),
-                  PREVIOUS.read_bytes()),
+                  tuple(path.read_bytes() for path in PREDECESSORS if path.exists())),
              plan(repo / RTC, (OVERLAY / RTC_PATCH).read_bytes(), revert)]
     changes = [step for step in steps if step[1]]
     verb = "revert" if revert else "apply"

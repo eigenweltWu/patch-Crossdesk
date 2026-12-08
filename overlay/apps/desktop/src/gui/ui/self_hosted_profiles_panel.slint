@@ -33,17 +33,17 @@ export global CustomPatchStrings {
     public pure function shared-identity-hint(local-id: string) -> string {
         if local-id != "" {
             return self.tx(
-                "所有自托管配置共用同一本机 ID 与密码（当前自托管 ID：" + local-id + "）",
-                "所有自託管組態共用同一本機 ID 與密碼（目前自託管 ID：" + local-id + "）",
-                "All self-hosted profiles share the same local ID & password (ID: " + local-id + ")",
-                "Все профили используют единый локальный ID и пароль (ID: " + local-id + ")"
+                "当前服务器的设备 ID 与密码（设备 ID：" + local-id + "）",
+                "目前伺服器的裝置 ID 與密碼（裝置 ID：" + local-id + "）",
+                "Device ID & password for the current server (ID: " + local-id + ")",
+                "ID устройства и пароль текущего сервера (ID: " + local-id + ")"
             );
         }
         return self.tx(
-            "所有自托管配置均共用同一套本机 ID 与连接密码，可随时一键切换。",
-            "所有自託管組態均共用同一套本機 ID 與連線密碼，可隨時一鍵切換。",
-            "All self-hosted profiles share the same local ID and password.",
-            "Все профили используют один и тот же локальный ID и пароль."
+            "首次连接时会向当前服务器注册设备 ID。",
+            "首次連線時會向目前伺服器註冊裝置 ID。",
+            "The first connection registers a device ID with the current server.",
+            "При первом подключении ID устройства регистрируется на текущем сервере."
         );
     }
     public pure function official-server() -> string {

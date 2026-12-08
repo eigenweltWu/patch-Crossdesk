@@ -162,7 +162,7 @@ index d52c1d3daa504d5add9185c67e461940883fd4b0..4eef5cd4638da710cef9fb4103b03ae9
    int Load(LoadMode mode = LoadMode::RepairFile);
    int Save();
 diff --git a/apps/desktop/src/gui/application/gui_application.cpp b/apps/desktop/src/gui/application/gui_application.cpp
-index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..4b5cefcf75765197014e721f185470855c28611a 100644
+index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f693f89be8ae67910b52c3d822f5bf5431d54e0f 100644
 --- a/apps/desktop/src/gui/application/gui_application.cpp
 +++ b/apps/desktop/src/gui/application/gui_application.cpp
 @@ -1,5 +1,6 @@
@@ -172,7 +172,27 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..4b5cefcf75765197014e721f18547085
  
  #include <SDL3/SDL.h>
  #include <display_stream_id.h>
-@@ -1763,6 +1764,7 @@ int GuiApplication::Run(bool login_launch) {
+@@ -1664,17 +1665,12 @@ int GuiApplication::Run(bool login_launch) {
+                   "%d", signal_port);
+   }
+ 
+-#if defined(__linux__) && !defined(__OHOS__)
+   try {
+     if (!InitializeSettings()) return -1;
+-  } catch (const std::system_error&) {
+-    // Credential I/O errors are logged by SettingsManager. Exit cleanly rather
+-    // than initializing a new identity or crashing with an uncaught exception.
++  } catch (const std::exception& error) {
++    LOG_ERROR("Cannot initialize desktop settings: {}", error.what());
+     return -1;
+   }
+-#else
+-  if (!InitializeSettings()) return -1;
+-#endif
+ #ifdef _WIN32
+   // Older credential caches and trust stores are available after settings initialization.
+   std::string autostart_migration_error;
+@@ -1763,6 +1759,7 @@ int GuiApplication::Run(bool login_launch) {
  void GuiApplication::InitializeLogger() { InitLogger(exec_log_path_); }
  
  bool GuiApplication::InitializeSettings() {
@@ -180,7 +200,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..4b5cefcf75765197014e721f18547085
    settings_.Load();
    if (!settings_.UpgradeHistory()) return false;
    settings_.SelectHistoryServer();
-@@ -2239,6 +2241,8 @@ void GuiApplication::ResetSettingsUi(bool gallery_window) {
+@@ -2239,6 +2236,8 @@ void GuiApplication::ResetSettingsUi(bool gallery_window) {
    main->set_server_host(signal_server_ip_self_);
    main->set_server_port(signal_server_port_self_);
    main->set_self_host_settings_error("");
@@ -189,7 +209,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..4b5cefcf75765197014e721f18547085
    main->set_gallery_resolution_index(ui_->gallery.stream_settings.resolution);
    main->set_gallery_frame_rate_index(ui_->gallery.stream_settings.FrameRateIndex());
    main->set_gallery_resolution_draft(ui_->gallery.stream_settings.resolution);
-@@ -2717,6 +2721,73 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
+@@ -2717,6 +2716,78 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
                                     ? UiText(std::to_string(signal_port))
                                     : slint::SharedString{});
    });
@@ -226,7 +246,12 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..4b5cefcf75765197014e721f18547085
 +                },
 +                [this, previous_route] {
 +                  if (config_center_->IsSelfHosted()) {
-+                    settings_.LoadCachedSelfHostedIdentity();
++                    try {
++                      settings_.LoadCachedSelfHostedIdentity();
++                    } catch (const std::exception& error) {
++                      LOG_ERROR("Cannot switch self-hosted identity: {}", error.what());
++                      return false;
++                    }
 +                  } else {
 +                    settings_.ActivateCachedPublicIdentity();
 +                  }
@@ -395,12 +420,21 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..4b5cefcf75765197014e721f18547085
  
    if (wall_changed) {
      ui_->gallery.stream_settings = *wall_settings;
-@@ -7169,6 +7287,11 @@ void GuiApplication::LoadHistoryWorkspace() {
+@@ -7169,6 +7287,20 @@ void GuiApplication::LoadHistoryWorkspace() {
  }
  
  void GuiApplication::ApplySettingsFromConfig(bool reconnect) {
 +  if (config_center_->IsSelfHosted()) {
-+    settings_.LoadCachedSelfHostedIdentity();
++    try {
++      settings_.LoadCachedSelfHostedIdentity();
++    } catch (const std::exception& error) {
++      LOG_ERROR("Cannot apply self-hosted identity: {}", error.what());
++      if (ui_) {
++        for (const auto& window : {ui_->main, ui_->wall})
++          window->set_self_host_settings_error(UiText(localization::self_hosted_save_failed[localization_language_index_]));
++      }
++      return;
++    }
 +  } else {
 +    settings_.ActivateCachedPublicIdentity();
 +  }
@@ -436,14 +470,79 @@ index 8d502639dce4dc3bb048487704c947d252b55f3e..2ec5ab363f9b7fedfe9a7826f4dd3faf
    bool use_xwayland_gui_ = false;
    bool use_x11_custom_titlebar_ = false;
 diff --git a/apps/desktop/src/gui/features/settings/settings_manager.cpp b/apps/desktop/src/gui/features/settings/settings_manager.cpp
-index 11b25e2c856871ee4980ea4d3161e8a26a3b0627..96f4b18acffc69a5d2a299f6cfcbae127d5e1756 100644
+index 11b25e2c856871ee4980ea4d3161e8a26a3b0627..b2b56ae2282f7cdeaab4d259496478a00ef795ce 100644
 --- a/apps/desktop/src/gui/features/settings/settings_manager.cpp
 +++ b/apps/desktop/src/gui/features/settings/settings_manager.cpp
-@@ -452,7 +452,11 @@ int SettingsManager::Load() {
+@@ -1,4 +1,4 @@
+-#include "history_server_endpoint.h"
++#include "common/scoped_device_identity.h"
+ #include "features/settings/settings_manager.h"
+ 
+ #include <cerrno>
+@@ -31,6 +31,7 @@
+ #include "localization.h"
+ #include "features/gallery/gallery_workspace.h"
+ #include "signal_server_settings.h"
++#include "config_center/legacy_identity_owner.h"
+ #include "network/lan/lan_identity.h"
+ #include "rd_log.h"
+ #include "runtime/gui_runtime.h"
+@@ -255,6 +256,7 @@ bool SettingsManager::ApplyHostIdentity(const std::string& identity, bool self_h
+     return false;
+   std::lock_guard lock(cache_mutex_);
+   ActivateIdentity(identity.c_str(), self_hosted);
++  if (self_hosted && !scoped_device_identity::Save(SelfHostedEndpointKey(), identity)) return false;
+   return SaveLocked() == 0;
+ }
+ 
+@@ -268,7 +270,9 @@ int SettingsManager::SaveLocked() {
+              owner_.client_id_with_password_);
+   std::memcpy(cache_v2_.key, owner_.aes128_key_, sizeof(owner_.aes128_key_));
+   std::memcpy(cache_v2_.iv, owner_.aes128_iv_, sizeof(owner_.aes128_iv_));
+-  CopyString(cache_v2_.self_hosted_id, owner_.self_hosted_id_);
++  // Keep the legacy unscoped field byte-for-byte intact. It has no endpoint
++  // owner and is retained solely for an explicit, verified migration; writing
++  // the active endpoint into it would reintroduce cross-endpoint leakage.
+ 
+   cache_v3_.magic = credential_cache::kMagic;
+   cache_v3_.version = credential_cache::kVersion;
+@@ -304,6 +308,13 @@ int SettingsManager::SaveLocked() {
+   return owner_.PublishSharedIdentity() ? 0 : -1;
+ }
+ 
++std::string SettingsManager::SelfHostedEndpointKey() const {
++  if (!owner_.config_center_ || !owner_.config_center_->IsSelfHosted()) return {};
++  const auto [_, host, port] = GetSignalServerSettings(*owner_.config_center_);
++  if (host.empty() || port < 1 || port > 65535) return {};
++  return scoped_device_identity::Key(host, port);
++}
++
+ bool SettingsManager::ReadV3Locked() {
+   CacheV3 loaded{};
+ #if defined(__linux__) && !defined(__OHOS__)
+@@ -368,7 +379,7 @@ bool SettingsManager::ReadV2Locked() {
+ std::string SettingsManager::ActiveIdentity() const {
+   std::lock_guard<std::mutex> lock(cache_mutex_);
+   return owner_.config_center_->IsSelfHosted()
+-             ? cache_v2_.self_hosted_id
++             ? owner_.self_hosted_id_
+              : cache_v2_.client_id_with_password;
+ }
+ 
+@@ -452,7 +463,20 @@ int SettingsManager::Load() {
  
    lock.unlock();
  
 -  ActivateCachedPublicIdentity();
++  // Migrate only a uniquely identified legacy owner. This is deliberately
++  // before selecting the active endpoint; the migration API writes only the
++  // supplied vault key and never changes the active in-memory identity.
++  if (cache_v2_.self_hosted_id[0] != '\0') {
++    const auto owner = LegacySelfHostedOwner(*owner_.config_center_);
++    if (owner && !MigrateLegacySelfHostedIdentity(owner->first, owner->second))
++      throw std::runtime_error("Could not migrate the previous self-hosted device identity");
++  }
++
 +  if (owner_.config_center_ && owner_.config_center_->IsSelfHosted()) {
 +    LoadCachedSelfHostedIdentity();
 +  } else {
@@ -452,15 +551,49 @@ index 11b25e2c856871ee4980ea4d3161e8a26a3b0627..96f4b18acffc69a5d2a299f6cfcbae12
  
    legacy_history_ =
        std::make_shared<Thumbnail>(owner_.cache_path_ + "/thumbnails/",
-@@ -567,10 +571,13 @@ bool SettingsManager::StagePendingPasswordChange(
+@@ -488,25 +512,15 @@ int SettingsManager::Load() {
+ 
+ bool SettingsManager::LoadCachedSelfHostedIdentity() {
+   std::lock_guard<std::mutex> lock(cache_mutex_);
+-  if ((!ReadV3Locked() && !ReadV2Locked()) ||
+-      cache_v2_.self_hosted_id[0] == '\0') {
+-    std::memset(owner_.self_hosted_id_, 0, sizeof(owner_.self_hosted_id_));
+-    std::memset(owner_.client_id_, 0, sizeof(owner_.client_id_));
+-    std::memset(owner_.password_saved_, 0, sizeof(owner_.password_saved_));
++  credential_store::Secret value;
++  const auto status = scoped_device_identity::Load(SelfHostedEndpointKey(), value);
++  if (status != scoped_device_identity::Status::Loaded) {
++    ActivateIdentity("", true);
++    if (status == scoped_device_identity::Status::Error)
++      throw std::runtime_error("Cannot read the selected server's device credentials");
+     return false;
+   }
+-
+-  CopyString(owner_.self_hosted_id_, cache_v2_.self_hosted_id);
+-  const char *at_pos = std::strchr(owner_.self_hosted_id_, '@');
+-  if (at_pos == nullptr) {
+-    CopyString(owner_.client_id_, owner_.self_hosted_id_);
+-    std::memset(owner_.password_saved_, 0, sizeof(owner_.password_saved_));
+-  } else {
+-    const std::string id(owner_.self_hosted_id_,
+-                         at_pos - owner_.self_hosted_id_);
+-    CopyString(owner_.client_id_, id.c_str());
+-    CopyString(owner_.password_saved_, at_pos + 1);
+-  }
++  ActivateIdentity(value.text.c_str(), true);
+   return true;
+ }
+ 
+@@ -567,10 +581,14 @@ bool SettingsManager::StagePendingPasswordChange(
    }
  
    std::lock_guard<std::mutex> lock(cache_mutex_);
 +  const bool same_pending_namespace =
 +      cache_v3_.pending_self_hosted == self_hosted &&
-+      (self_hosted ||
-+       (cache_v3_.pending_server_port == server_port &&
-+        server_host == cache_v3_.pending_server_host));
++      cache_v3_.pending_server_port == server_port &&
++      scoped_device_identity::Key(server_host, server_port) ==
++          scoped_device_identity::Key(cache_v3_.pending_server_host,
++                                cache_v3_.pending_server_port);
    if (cache_v3_.pending_identity[0] != '\0' &&
 -      (cache_v3_.pending_self_hosted != self_hosted ||
 -       cache_v3_.pending_server_port != server_port ||
@@ -469,7 +602,7 @@ index 11b25e2c856871ee4980ea4d3161e8a26a3b0627..96f4b18acffc69a5d2a299f6cfcbae12
         request_id != cache_v3_.pending_request_id)) {
      LOG_WARN("Refuse to overwrite an unresolved password change");
      return false;
-@@ -593,10 +600,12 @@ std::string SettingsManager::PendingPasswordChangeIdentity(
+@@ -593,10 +611,13 @@ std::string SettingsManager::PendingPasswordChangeIdentity(
      std::string* request_id) const {
    std::lock_guard<std::mutex> lock(cache_mutex_);
    if (request_id) request_id->clear();
@@ -479,15 +612,122 @@ index 11b25e2c856871ee4980ea4d3161e8a26a3b0627..96f4b18acffc69a5d2a299f6cfcbae12
 -      server_host != cache_v3_.pending_server_host) {
 +  const bool same_pending_namespace =
 +      cache_v3_.pending_self_hosted == self_hosted &&
-+      (self_hosted ||
-+       (cache_v3_.pending_server_port == server_port &&
-+        server_host == cache_v3_.pending_server_host));
++      cache_v3_.pending_server_port == server_port &&
++      scoped_device_identity::Key(server_host, server_port) ==
++          scoped_device_identity::Key(cache_v3_.pending_server_host,
++                                cache_v3_.pending_server_port);
 +  if (cache_v3_.pending_identity[0] == '\0' || !same_pending_namespace) {
      return {};
    }
    if (request_id) *request_id = cache_v3_.pending_request_id;
+@@ -612,6 +633,11 @@ bool SettingsManager::PromotePendingPasswordChange() {
+   const CacheV3 previous = cache_v3_;
+   const std::string identity = cache_v3_.pending_identity;
+   const bool self_hosted = cache_v3_.pending_self_hosted;
++  if (self_hosted &&
++      scoped_device_identity::Key(cache_v3_.pending_server_host,
++                            cache_v3_.pending_server_port) !=
++          SelfHostedEndpointKey())
++    return false;
+   ActivateIdentity(identity.c_str(), self_hosted);
+   std::memset(cache_v3_.pending_identity, 0,
+               sizeof(cache_v3_.pending_identity));
+@@ -621,7 +647,8 @@ bool SettingsManager::PromotePendingPasswordChange() {
+   cache_v3_.pending_self_hosted = false;
+   std::memset(cache_v3_.pending_request_id, 0,
+               sizeof(cache_v3_.pending_request_id));
+-  if (SaveLocked() != 0) {
++  if ((self_hosted && !scoped_device_identity::Save(SelfHostedEndpointKey(), identity)) ||
++      SaveLocked() != 0) {
+     // The already-durable pending credential remains the recovery source on
+     // disk. Keep it in memory as well so a reconnect in this process retries
+     // the credential that the server has accepted.
+@@ -636,6 +663,11 @@ bool SettingsManager::ClearPendingPasswordChange() {
+   if (cache_v3_.pending_identity[0] == '\0') {
+     return true;
+   }
++  if (cache_v3_.pending_self_hosted &&
++      scoped_device_identity::Key(cache_v3_.pending_server_host,
++                            cache_v3_.pending_server_port) !=
++          SelfHostedEndpointKey())
++    return false;
+ 
+   const CacheV3 previous = cache_v3_;
+   std::memset(cache_v3_.pending_identity, 0,
+@@ -653,18 +685,46 @@ bool SettingsManager::ClearPendingPasswordChange() {
+   return true;
+ }
+ 
+-void SettingsManager::PersistSelfHostedIdentity(const char *client_id) {
++void SettingsManager::PersistSelfHostedIdentity(const char *client_id,
++                                                const std::string& endpoint_key) {
+   if (!client_id) {
+     return;
+   }
+ 
+   std::lock_guard<std::mutex> lock(cache_mutex_);
+   CopyString(owner_.self_hosted_id_, client_id);
+-  if (SaveLocked() != 0) {
++  if (!scoped_device_identity::Save(endpoint_key, client_id) || SaveLocked() != 0) {
+     LOG_ERROR("Failed to persist self-hosted identity atomically");
+   }
+ }
+ 
++bool SettingsManager::MigrateLegacySelfHostedIdentity(
++    const std::string& verified_host, int verified_port) {
++  std::lock_guard<std::mutex> lock(cache_mutex_);
++  if (verified_host.empty() || verified_port < 1 || verified_port > 65535 ||
++      cache_v2_.self_hosted_id[0] == '\0')
++    return false;
++  const auto endpoint_key = scoped_device_identity::Key(verified_host, verified_port);
++  credential_store::Secret existing;
++  const auto status = scoped_device_identity::Load(endpoint_key, existing);
++  if (status == scoped_device_identity::Status::Error) return false;
++  if (status == scoped_device_identity::Status::Loaded && existing.text != cache_v2_.self_hosted_id)
++    return false;
++  if (status == scoped_device_identity::Status::Missing &&
++      !scoped_device_identity::Save(endpoint_key, cache_v2_.self_hosted_id))
++    return false;
++  // Retire only after the scoped vault entry is durable. If this cache write
++  // fails, the legacy field remains and the next launch retries safely.
++  const CacheV2 previous_cache = cache_v2_;
++  std::memset(cache_v2_.self_hosted_id, 0, sizeof(cache_v2_.self_hosted_id));
++  if (SaveLocked() != 0) {
++    cache_v2_ = previous_cache;
++    return false;
++  }
++  LOG_INFO("Migrated the previous self-hosted identity to its saved server");
++  return true;
++}
++
+ std::filesystem::path SettingsManager::ConfiguredHistoryDirectory() const {
+   const auto [_, address, port] = GetSignalServerSettings(*owner_.config_center_);
+   return std::filesystem::path(owner_.cache_path_) / "recent_servers" /
+diff --git a/apps/desktop/src/gui/features/settings/settings_manager.h b/apps/desktop/src/gui/features/settings/settings_manager.h
+index f7570729f58e80d41c81fb2fc24e36a4e56e134d..5d57350d8778da543fa80d465d0f08b8c5ff9b60 100644
+--- a/apps/desktop/src/gui/features/settings/settings_manager.h
++++ b/apps/desktop/src/gui/features/settings/settings_manager.h
+@@ -40,11 +40,17 @@ public:
+   // Loads the cached self-hosted identity into the owner's active connection
+   // fields. Returns true only when a non-empty identity was restored.
+   bool LoadCachedSelfHostedIdentity();
++  std::string SelfHostedEndpointKey() const;
+   // Restores the public-server identity kept in the in-memory cache fields.
+   // This must run when switching away from a self-hosted server so signal
+   // callbacks are matched against the identity used by the replacement peer.
+   bool ActivateCachedPublicIdentity();
+-  void PersistSelfHostedIdentity(const char *client_id);
++  void PersistSelfHostedIdentity(const char *client_id,
++                                 const std::string& endpoint_key);
++  // Explicit migration only: caller must supply the machine-verified legacy
++  // endpoint. Never infer ownership from the unscoped legacy cache field.
++  bool MigrateLegacySelfHostedIdentity(const std::string& verified_host,
++                                       int verified_port);
+ 
+   // Password rotation is deliberately persisted in two phases. The active
+   // credential remains usable while the pending credential records the value
 diff --git a/apps/desktop/src/gui/runtime/connection_runtime.cpp b/apps/desktop/src/gui/runtime/connection_runtime.cpp
-index 2976f538632209ab086cfe4fd9558860c86c08b8..bb90c00a75dde54dc128722058caacd7b993c2db 100644
+index 2976f538632209ab086cfe4fd9558860c86c08b8..da97268e08533a1f16ddc4585390ab3228b8ce70 100644
 --- a/apps/desktop/src/gui/runtime/connection_runtime.cpp
 +++ b/apps/desktop/src/gui/runtime/connection_runtime.cpp
 @@ -10,6 +10,7 @@
@@ -498,9 +738,14 @@ index 2976f538632209ab086cfe4fd9558860c86c08b8..bb90c00a75dde54dc128722058caacd7
  #include "platform/video_renderer.h"
  #include "rd_log.h"
  #include "rendering/video_frame_diagnostics.h"
-@@ -857,8 +858,8 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
+@@ -855,10 +856,12 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
+         memcpy(&props->params_, &params_, sizeof(MiniRtcParams));
+         props->params_.user_id = props->local_id_.c_str();
          props->params_.on_receive_video_frame = PeerEventHandler::OnReceiveVideoBuffer;
-         props->peer_events_ = std::make_shared<PeerEventHandler>(*this);
+-        props->peer_events_ = std::make_shared<PeerEventHandler>(*this);
++        props->peer_events_ = std::make_shared<PeerEventHandler>(*this, nullptr,
++            props->params_.signal_server_ip, props->params_.signal_server_port,
++            config_center_->IsSelfHosted() ? settings_.SelfHostedEndpointKey() : std::string{});
          props->params_.user_data = props->peer_events_.get();
 -        props->peer_ = MiniRtcCreatePeerWithSignalingProxy(
 -            &props->params_, dll_log_path_.c_str(), preferred_video_codec_,
@@ -510,7 +755,7 @@ index 2976f538632209ab086cfe4fd9558860c86c08b8..bb90c00a75dde54dc128722058caacd7
  
          props->connection_status_.store(MiniRtcConnectionStatus::MiniRtcConnectionConnecting);
 diff --git a/apps/desktop/src/gui/runtime/gui_runtime.cpp b/apps/desktop/src/gui/runtime/gui_runtime.cpp
-index 8f7d31b8b3c48e903abd0ea3ce2e58235be01543..a0496441c1a2cfcf36092605b03262ba9e6cf7ae 100644
+index 8f7d31b8b3c48e903abd0ea3ce2e58235be01543..7a6358193b9f604730c3208600133c25d2c04bac 100644
 --- a/apps/desktop/src/gui/runtime/gui_runtime.cpp
 +++ b/apps/desktop/src/gui/runtime/gui_runtime.cpp
 @@ -1,4 +1,5 @@
@@ -519,6 +764,45 @@ index 8f7d31b8b3c48e903abd0ea3ce2e58235be01543..a0496441c1a2cfcf36092605b03262ba
  
  #include <SDL3/SDL_timer.h>
  
+@@ -366,7 +367,13 @@ int GuiRuntime::CreateConnectionPeer() {
+   if (connection_peer_cleanup_.valid()) return 0;
+   {
+     std::unique_lock lock(remote_sessions_mutex_);
+-    peer_events_ = std::make_shared<PeerEventHandler>(*this, unattended_host_ ? nullptr : thumbnail_);
++    const auto host = config_center_->IsSelfHosted() ? config_center_->GetSignalServerHost()
++                                                     : config_center_->GetDefaultServerHost();
++    const auto port = config_center_->IsSelfHosted() ? config_center_->GetSignalServerPort()
++                                                     : config_center_->GetDefaultSignalServerPort();
++    peer_events_ = std::make_shared<PeerEventHandler>(*this,
++        unattended_host_ ? nullptr : thumbnail_, host, port,
++        config_center_->IsSelfHosted() ? settings_.SelfHostedEndpointKey() : std::string{});
+   }
+   params_.use_cfg_file = false;
+ 
+@@ -379,21 +386,15 @@ int GuiRuntime::CreateConnectionPeer() {
+ 
+     std::string current_self_hosted_ip = config_center_->GetSignalServerHost();
+     bool use_cached_id = false;
+-#if defined(__linux__) && !defined(__OHOS__)
+     try {
+       use_cached_id = settings_.LoadCachedSelfHostedIdentity();
+-    } catch (const std::system_error&) {
++    } catch (const std::exception&) {
+       // Keep the cached identity and avoid requesting a replacement identity
+       // when its file is temporarily inaccessible. SettingsManager logs why.
+       return -1;
+     }
+-#else
+-    use_cached_id = settings_.LoadCachedSelfHostedIdentity();
+-#endif
+     if (!use_cached_id) {
+-      LOG_INFO(
+-          "secure_cache_v2.enc not found, will use empty id to get new id from "
+-          "server");
++      LOG_INFO("Requesting a new device ID for the selected self-hosted endpoint");
+     }
+ 
+     if (use_cached_id && strlen(self_hosted_id_) > 0) {
 @@ -515,7 +516,7 @@ int GuiRuntime::CreateConnectionPeer() {
    if (unattended_host_ && devices_.EnsureCaptureReady() != 0) return -1;
    {
@@ -528,6 +812,86 @@ index 8f7d31b8b3c48e903abd0ea3ce2e58235be01543..a0496441c1a2cfcf36092605b03262ba
          preferred_video_codec_, managed_host_frontend_ ? "" : config_center_->GetSignalingProxy().c_str());
    }
    if (peer_) {
+diff --git a/apps/desktop/src/gui/runtime/peer_event_handler.cpp b/apps/desktop/src/gui/runtime/peer_event_handler.cpp
+index 8650321b25c79653fa98ab3799487b552a534d7c..40edc7e20ffb4bd63b64ba6774f2d69ba9337e2f 100644
+--- a/apps/desktop/src/gui/runtime/peer_event_handler.cpp
++++ b/apps/desktop/src/gui/runtime/peer_event_handler.cpp
+@@ -112,8 +112,11 @@ void PeerEventHandler::SendClientInfo(MiniRtcPeerPtr* peer,
+   }
+ }
+ 
+-PeerEventHandler::PeerEventHandler(GuiRuntime& owner, std::shared_ptr<Thumbnail> incoming_history)
+-    : owner_(owner), incoming_history_(std::move(incoming_history)) {
++PeerEventHandler::PeerEventHandler(GuiRuntime& owner, std::shared_ptr<Thumbnail> incoming_history,
++    std::string signaling_host, int signaling_port, std::string identity_namespace)
++    : owner_(owner), signaling_host_(std::move(signaling_host)), signaling_port_(signaling_port),
++      identity_namespace_(std::move(identity_namespace)),
++      incoming_history_(std::move(incoming_history)) {
+   owner_.transfers_.Connected(this, "");
+ }
+ 
+@@ -639,15 +642,22 @@ void PeerEventHandler::OnNetStatusReport(
+   GuiRuntime* runtime = &handler->owner_;
+ 
+   if (!handler->IsDirect() && runtime->config_center_->IsIpDirectOnly()) return;
++  if (!handler->IsDirect() && !handler->signaling_host_.empty()) {
++    const bool self_hosted = runtime->config_center_->IsSelfHosted();
++    const auto host = self_hosted ? runtime->config_center_->GetSignalServerHost()
++                                  : runtime->config_center_->GetDefaultServerHost();
++    const auto port = self_hosted ? runtime->config_center_->GetSignalServerPort()
++                                  : runtime->config_center_->GetDefaultSignalServerPort();
++    if (host != handler->signaling_host_ || port != handler->signaling_port_) return;
++    if (runtime->settings_.SelfHostedEndpointKey() != handler->identity_namespace_) return;
++  }
+ 
+   if (const char* at_pos = handler->IsDirect() ? nullptr : strchr(client_id, '@');
+       at_pos && strchr(user_id, '-') == nullptr) {
+     const std::string id(client_id, at_pos - client_id);
+     const std::string password(at_pos + 1);
+ 
+-    bool is_self_hosted = runtime->config_center_->IsSelfHosted();
+-
+-    if (is_self_hosted) {
++    if (!handler->identity_namespace_.empty()) {
+       memset(&runtime->client_id_, 0, sizeof(runtime->client_id_));
+       strncpy(runtime->client_id_, id.c_str(), sizeof(runtime->client_id_) - 1);
+       runtime->client_id_[sizeof(runtime->client_id_) - 1] = '\0';
+@@ -664,7 +674,7 @@ void PeerEventHandler::OnNetStatusReport(
+ 
+       LOG_DEBUG("Use self-hosted client id [{}] and save to cache file", id);
+ 
+-      runtime->settings_.PersistSelfHostedIdentity(client_id);
++      runtime->settings_.PersistSelfHostedIdentity(client_id, handler->identity_namespace_);
+     } else {
+       memset(&runtime->client_id_, 0, sizeof(runtime->client_id_));
+       strncpy(runtime->client_id_, id.c_str(), sizeof(runtime->client_id_) - 1);
+diff --git a/apps/desktop/src/gui/runtime/peer_event_handler.h b/apps/desktop/src/gui/runtime/peer_event_handler.h
+index 81647953f3657b2007d3058e9f53971d78343306..86f9af7663fdebe75d41c0861857f4fcbcf6fd4b 100644
+--- a/apps/desktop/src/gui/runtime/peer_event_handler.h
++++ b/apps/desktop/src/gui/runtime/peer_event_handler.h
+@@ -30,7 +30,9 @@ struct Session;
+ // Adapts MiniRTC C callbacks to the GUI runtime.
+ class PeerEventHandler {
+ public:
+-  explicit PeerEventHandler(GuiRuntime &owner, std::shared_ptr<Thumbnail> incoming_history = {});
++  explicit PeerEventHandler(GuiRuntime &owner, std::shared_ptr<Thumbnail> incoming_history = {},
++                            std::string signaling_host = {}, int signaling_port = 0,
++                            std::string identity_namespace = {});
+ 
+   void BindDirect(const std::shared_ptr<lan::Session>& session) {
+     direct_ = session;
+@@ -99,6 +101,11 @@ private:
+   size_t early_data_bytes_ = 0;
+ 
+   GuiRuntime& owner_;
++  // Identity callbacks can arrive after a peer is replaced. Bind persistence
++  // to the peer's route so a late callback cannot overwrite another profile.
++  const std::string signaling_host_;
++  const int signaling_port_;
++  const std::string identity_namespace_;
+   const std::shared_ptr<Thumbnail> incoming_history_;
+   DeviceLogin device_login_;
+   ClipboardTextChannels clipboard_text_;
 diff --git a/apps/desktop/src/gui/ui/clipboard_file_notification.slint b/apps/desktop/src/gui/ui/clipboard_file_notification.slint
 index 4ceac2c2ce6e814b7d821867099cef04cf9ea8bb..46753c4a975155a917c5ca8903bbef26adf00cb3 100644
 --- a/apps/desktop/src/gui/ui/clipboard_file_notification.slint
@@ -955,10 +1319,22 @@ index ec51081c59199ad3005742a505ac97e6d9226d49..f2ed1955adcb95a25983ba553bd763cd
  
      if root.release-welcome-open && root.main-unobstructed: Rectangle {
 diff --git a/apps/desktop/src/platform/windows/gui/application/local_host_application.cpp b/apps/desktop/src/platform/windows/gui/application/local_host_application.cpp
-index e197595e3bba933d0ace6e64673abd1efd714172..5438470bd72ef007ac46280ad4b936a007778363 100644
+index e197595e3bba933d0ace6e64673abd1efd714172..68fce354c5cebcca8dc3f87e042af883ce2c8c6e 100644
 --- a/apps/desktop/src/platform/windows/gui/application/local_host_application.cpp
 +++ b/apps/desktop/src/platform/windows/gui/application/local_host_application.cpp
-@@ -347,9 +347,13 @@ void GuiApplication::TickLocalHost() {
+@@ -106,6 +106,11 @@ void GuiRuntime::PublishLocalHostStatus() {
+   Json status{{"op", "status"}, {"online", signal_connected_.load()},
+       {"server_restarting", signal_status_ == MiniRtcSignalServerRestarting},
+       {"identity", settings_.ActiveIdentity()}, {"self_hosted", config_center_->IsSelfHosted()},
++      {"identity_server", Json{{"host", config_center_->IsSelfHosted()
++          ? config_center_->GetSignalServerHost() : config_center_->GetDefaultServerHost()},
++          {"port", config_center_->IsSelfHosted() ? config_center_->GetSignalServerPort()
++          : config_center_->GetDefaultSignalServerPort()},
++          {"self_hosted", config_center_->IsSelfHosted()}}},
+       {"controllers", std::move(controllers)},
+       {"capture", screen_capturer_is_started_ && host_capture_tick_ != 0 &&
+                   SDL_GetTicks() - host_capture_tick_.load() < 2000},
+@@ -347,9 +352,13 @@ void GuiApplication::TickLocalHost() {
          } else if (op == "config") {
            const auto previous = config_center_->ExportSharedHostConfig();
            const auto server = GetSignalingRoute(*config_center_);
@@ -973,11 +1349,228 @@ index e197595e3bba933d0ace6e64673abd1efd714172..5438470bd72ef007ac46280ad4b936a0
            if (ok && reconnect && HasActiveSession()) {
              config_center_->ApplySharedHostConfig(previous, nullptr, false, true);
              ok = false;
+@@ -504,12 +513,24 @@ void GuiApplication::TickLocalHost() {
+               if (changed) ApplySettingsFromConfig(false);
+             }
+           }
+-          if (!local_host_status_.config_dirty && local_host_status_.identity_dirty) {
++          if (!local_host_status_.config_dirty && local_host_status_.identity_dirty &&
++              status.contains("identity_server") && status["identity_server"].is_object()) {
+             // ApplyHostIdentity may activate the identity before a disk write
+             // fails. Retry persistence even if ActiveIdentity already matches.
+             const auto& identity = status.at("identity").get_ref<const std::string&>();
+-            local_host_status_.identity_dirty = !identity.empty() &&
+-                !settings_.ApplyHostIdentity(identity, status.at("self_hosted"));
++            const auto& identity_server = status.at("identity_server");
++            const bool matches = identity_server.value("self_hosted", false) ==
++                    config_center_->IsSelfHosted() &&
++                identity_server.value("host", std::string{}) ==
++                    (config_center_->IsSelfHosted() ? config_center_->GetSignalServerHost()
++                                                    : config_center_->GetDefaultServerHost()) &&
++                identity_server.value("port", 0) ==
++                    (config_center_->IsSelfHosted() ? config_center_->GetSignalServerPort()
++                                                    : config_center_->GetDefaultSignalServerPort());
++            if (matches) {
++              local_host_status_.identity_dirty = !identity.empty() &&
++                  !settings_.ApplyHostIdentity(identity, status.at("self_hosted"));
++            }
+           }
+         }
+         {
+diff --git a/apps/desktop/src/platform/windows/gui/application/unattended_application.cpp b/apps/desktop/src/platform/windows/gui/application/unattended_application.cpp
+index ced72be76ec8695ed835047785d519cd3dae67f1..b722856bdda099b13c08ef8f9d17e642017eb1c9 100644
+--- a/apps/desktop/src/platform/windows/gui/application/unattended_application.cpp
++++ b/apps/desktop/src/platform/windows/gui/application/unattended_application.cpp
+@@ -43,7 +43,12 @@ int GuiApplication::RunUnattended(void* stop_event, void* heartbeat) {
+   if (config_center_->SetPrivacyScreen(false) != 0 ||
+       config_center_->SetSaveRemotePreviews(false) != 0)
+     return 1;
+-  if (!InitializeSettings()) return 1;
++  try {
++    if (!InitializeSettings()) return 1;
++  } catch (const std::exception& error) {
++    LOG_ERROR("Cannot initialize host settings: {}", error.what());
++    return 1;
++  }
+ 
+   // The transport and device controllers do not need a Slint window, an SDL
+   // video driver, a tray icon, or a logged-in user's audio/clipboard session.
+diff --git a/apps/desktop/src/platform/windows/service/shared_identity.cpp b/apps/desktop/src/platform/windows/service/shared_identity.cpp
+index 403df1905b3e614d621ae4137a6104bc49960228..345e47ce4226d77a941158f5683f759ab41c5f06 100644
+--- a/apps/desktop/src/platform/windows/service/shared_identity.cpp
++++ b/apps/desktop/src/platform/windows/service/shared_identity.cpp
+@@ -1,14 +1,19 @@
++#include "common/scoped_device_identity.h"
+ #include "shared_identity.h"
+ 
+ #include <algorithm>
+ #include <cstring>
+ #include <nlohmann/json.hpp>
+ #include <openssl/rand.h>
++#include <optional>
+ #include <set>
+ #include <stdexcept>
+ #include <system_error>
++#include <utility>
+ 
+ #include "common/credential_cache.h"
++#include "common/credential_store.h"
++#include "config_center/SimpleIni.h"
+ #include "private_file.h"
+ #include "unattended_config.h"
+ 
+@@ -132,6 +137,31 @@ credential_cache::CacheV3 ValidateCache(const std::string& bytes, bool allow_unr
+           "Connect once to obtain a device ID before enabling unattended startup");
+   return cache;
+ }
++struct ScopedIdentity {
++  std::string key;
++  std::string value;
++};
++std::optional<std::string> SelfHostedEndpointKey(const std::string& configuration) {
++  CSimpleIniA config;
++  config.SetUnicode(true);
++  Require(config.LoadData(configuration) >= 0, "Invalid shared host configuration");
++  if (!config.GetBoolValue("Settings", "enable_self_hosted", false)) return std::nullopt;
++  const std::string host = config.GetValue("Settings", "signal_server_host", "");
++  const int port = static_cast<int>(config.GetLongValue("Settings", "signal_server_port", 0));
++  Require(!host.empty() && port > 0 && port <= 65535, "Invalid self-hosted endpoint");
++  return scoped_device_identity::Key(host, port);
++}
++std::optional<ScopedIdentity> ReadScopedIdentity(const std::string& configuration) {
++  const auto key = SelfHostedEndpointKey(configuration);
++  if (!key) return std::nullopt;
++  credential_store::Secret identity;
++  const auto status = scoped_device_identity::Load(*key, identity);
++  Require(status != scoped_device_identity::Status::Error,
++          "Cannot read endpoint identity");
++  if (status == scoped_device_identity::Status::Missing) return std::nullopt;
++  Require(scoped_device_identity::ValidIdentity(identity.text), "Invalid endpoint identity");
++  return ScopedIdentity{*key, identity.text};
++}
+ void PreserveLocalCipher(const std::filesystem::path& directory,
+                          credential_cache::CacheV3& destination, bool gui) {
+   bool existing = false;
+@@ -195,7 +225,27 @@ Json Snapshot() {
+   auto data = Document(UnattendedDataPath() / kSnapshot);
+   Require(data.at("version") == 1 && data.at("host_config").is_string(),
+           "Unsupported shared identity version");
+-  ValidateCache(Unhex(data.at("cache_v3").get<std::string>()), data.value("lan_bootstrap", false));
++  const bool has_identity = data.contains("self_hosted_identity");
++  const bool has_endpoint_key = data.contains("self_hosted_endpoint_key");
++  Require(has_identity == has_endpoint_key, "Incomplete endpoint identity");
++  const bool has_scoped_identity = has_identity;
++  const bool initial_registration = data.value("initial_registration", false);
++  if (initial_registration)
++    Require(SelfHostedEndpointKey(data.at("host_config").get<std::string>()).has_value(),
++            "Initial registration requires a self-hosted endpoint");
++  if (has_scoped_identity) {
++    Require(data.at("self_hosted_endpoint_key").is_string() &&
++            data.at("self_hosted_identity").is_string() &&
++            scoped_device_identity::ValidIdentity(
++                data.at("self_hosted_identity").get<std::string>()),
++            "Invalid endpoint identity");
++    const auto expected = SelfHostedEndpointKey(data.at("host_config").get<std::string>());
++    Require(expected && *expected == data.at("self_hosted_endpoint_key").get<std::string>(),
++            "Endpoint identity does not match shared host configuration");
++  }
++  ValidateCache(Unhex(data.at("cache_v3").get<std::string>()),
++                data.value("lan_bootstrap", false) || has_scoped_identity ||
++                    initial_registration);
+   Require(Unhex(data.at("trust_private_key").get<std::string>()).size() == 32,
+           "Invalid shared device identity key");
+   ValidateTrustedDevices(data.at("trusted_devices"));
+@@ -351,6 +401,20 @@ std::unique_ptr<SharedHostIdentity> SharedHostIdentity::AcquireHost(std::string&
+ void SharedHostIdentity::Import() {
+   const auto data = Snapshot();
+   lan_bootstrap_ = data.value("lan_bootstrap", false);
++  std::optional<std::pair<std::string, std::string>> imported_identity;
++  if (data.contains("self_hosted_identity")) {
++    const auto key = data.at("self_hosted_endpoint_key").get<std::string>();
++    const auto value = data.at("self_hosted_identity").get<std::string>();
++    credential_store::Secret existing;
++    const auto status = scoped_device_identity::Load(key, existing);
++    Require(status != scoped_device_identity::Status::Error,
++            "Cannot inspect existing endpoint identity");
++    Require(status == scoped_device_identity::Status::Missing ||
++                existing.text.compare(0, 9, value, 0, 9) == 0,
++            "A different device is already registered for this endpoint");
++    if (status == scoped_device_identity::Status::Missing || existing.text != value)
++      imported_identity = std::make_pair(key, value);
++  }
+   private_file::EnsureDirectory(cache_, gui_);
+   private_file::EnsureDirectory(trusted_);
+   Json identity{{"version", 1}};
+@@ -377,10 +441,21 @@ void SharedHostIdentity::Import() {
+   private_file::Write(cache_ / "secure_cache_v2.enc",
+                       std::string(reinterpret_cast<const char*>(&cache.base), sizeof(cache.base)));
+   host_config_ = data.at("host_config").get<std::string>();
++  if (imported_identity) {
++    Require(scoped_device_identity::Save(imported_identity->first,
++        imported_identity->second),
++        "Cannot save endpoint identity");
++  }
+ }
+ 
+ std::string SharedHostIdentity::SerializeSnapshot(const std::string& configuration) const {
+-  auto cache = ValidateCache(Read(cache_ / "secure_cache_v3.enc"), lan_bootstrap_);
++  Require(!configuration.empty(), "Shared host configuration is missing");
++  const auto self_hosted = SelfHostedEndpointKey(configuration);
++  const auto scoped_identity = ReadScopedIdentity(configuration);
++  auto cache = ValidateCache(Read(cache_ / "secure_cache_v3.enc"),
++                             lan_bootstrap_ || self_hosted.has_value());
++  // An unscoped credential has no proven owner on another account.
++  std::memset(cache.base.self_hosted_id, 0, sizeof(cache.base.self_hosted_id));
+   std::memset(cache.base.key, 0, sizeof(cache.base.key));
+   std::memset(cache.base.iv, 0, sizeof(cache.base.iv));
+   cache.checksum = credential_cache::Checksum(&cache, offsetof(credential_cache::CacheV3, checksum));
+@@ -393,9 +468,14 @@ std::string SharedHostIdentity::SerializeSnapshot(const std::string& configurati
+   Require(Unhex(key).size() == 32, "Invalid device identity key");
+   const auto devices = PrivateDocument(trusted_ / "devices.json");
+   ValidateTrustedDevices(devices);
+-  Require(!configuration.empty(), "Shared host configuration is missing");
+   Json snapshot{{"version", 1}, {"cache_v3", Hex(identity_cache)}, {"trust_private_key", key},
+                 {"trusted_devices", devices}, {"host_config", configuration}};
++  if (self_hosted && !scoped_identity)
++    snapshot["initial_registration"] = true;
++  if (scoped_identity) {
++    snapshot["self_hosted_endpoint_key"] = scoped_identity->key;
++    snapshot["self_hosted_identity"] = scoped_identity->value;
++  }
+   if (lan_bootstrap_) snapshot["lan_bootstrap"] = true;
+   const auto contents = snapshot.dump();
+   Require(contents.size() <= 256 * 1024, "Shared identity is too large");
 diff --git a/apps/desktop/xmake/targets.lua b/apps/desktop/xmake/targets.lua
-index 25863bad309fc02ce6a9ae2cb11e3d2fff4d5230..0c3c16bcbc02064dd3e8b9a589f38ad663adb138 100644
+index 25863bad309fc02ce6a9ae2cb11e3d2fff4d5230..0592e13288821a02a485f0d38f95fa86d174b38d 100644
 --- a/apps/desktop/xmake/targets.lua
 +++ b/apps/desktop/xmake/targets.lua
-@@ -221,6 +221,28 @@ function setup_targets()
+@@ -101,13 +101,23 @@ function setup_targets()
+             add_syslinks("Advapi32", {public = true})
+         end
+ 
++    target("credential_store")
++        set_kind("object")
++        add_packages("openssl3")
++        add_files("apps/desktop/src/common/credential_store.cpp")
++        add_includedirs("apps/desktop/src/common", {public = true})
++        if is_os("windows") then
++            add_syslinks("Advapi32", {public = true})
++        end
++
+     target("desktop_common")
+         set_kind("object")
+-        add_deps("rd_log", "crossdesk_wire")
++        add_deps("rd_log", "crossdesk_wire", "credential_store")
+         add_packages("libyuv", "openssl3")
+         add_packages("concurrentqueue")
+         add_files("apps/desktop/src/common/*.cpp")
+-        remove_files("apps/desktop/src/common/private_file.cpp")
++        remove_files("apps/desktop/src/common/private_file.cpp",
++            "apps/desktop/src/common/credential_store.cpp")
+         add_deps("private_file")
+         if is_os("windows") then
+             add_files("apps/desktop/src/platform/windows/system_info.cpp",
+@@ -221,6 +231,48 @@ function setup_targets()
          set_default(false)
          add_files("apps/desktop/tests/connection_status_protocol_test.cpp")
  
@@ -1003,10 +1596,51 @@ index 25863bad309fc02ce6a9ae2cb11e3d2fff4d5230..0c3c16bcbc02064dd3e8b9a589f38ad6
 +            add_syslinks("Ws2_32")
 +        end
 +
++    target("sp_scoped_identity_test")
++        set_kind("binary")
++        set_default(false)
++        add_packages("asio", "openssl3")
++        add_includedirs("apps/desktop/src")
++        add_includedirs("libs/controller/include",
++            "deps/submodules/minirtc/src/api",
++            "deps/submodules/minirtc/src/common")
++        add_files("apps/desktop/tests/sp_scoped_identity_test.cpp",
++            "apps/desktop/src/common/credential_store.cpp",
++            "deps/submodules/minirtc/src/rtc/address_api.cpp")
++        if is_os("windows") then
++            add_syslinks("Advapi32", "Ws2_32")
++        elseif is_os("macosx") then
++            add_files("apps/desktop/src/platform/macos/credential_store.mm")
++            add_frameworks("Foundation", "Security")
++        elseif is_os("linux") then
++            add_syslinks("dl")
++        end
++
      target("video_callback_lifetime_test")
          set_kind("binary")
          set_default(false)
-@@ -594,7 +616,7 @@ function setup_targets()
+@@ -553,14 +605,17 @@ function setup_targets()
+     if is_os("windows") then
+         target("windows_unattended_config")
+             set_kind("object")
+-            add_deps("private_file")
+-            add_packages("nlohmann_json")
++            add_deps("private_file", "credential_store")
++            add_packages("asio", "nlohmann_json", "openssl3")
+             add_files("apps/desktop/src/platform/windows/service/unattended_security.cpp")
+             add_files("apps/desktop/src/platform/windows/service/unattended_config.cpp")
+             add_files("apps/desktop/src/platform/windows/service/shared_identity.cpp")
++            add_files("deps/submodules/minirtc/src/rtc/address_api.cpp")
++            add_includedirs("deps/submodules/minirtc/src/api", "deps/submodules/minirtc/src/common")
+             add_includedirs("apps/desktop/src")
++            add_includedirs("libs/controller/include")
+             add_includedirs("apps/desktop/src/platform/windows/service")
+-            add_syslinks("Advapi32", "Shell32", "Ole32", "Ntdll", {public = true})
++            add_syslinks("Advapi32", "Shell32", "Ole32", "Ntdll", "Ws2_32", {public = true})
+ 
+         target("windows_unattended_security_test")
+             set_kind("binary")
+@@ -594,7 +649,7 @@ function setup_targets()
  
      target("config_center")
          set_kind("object")

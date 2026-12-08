@@ -90,6 +90,7 @@ class CustomPatchBridge {
   std::unique_ptr<asio::thread_pool> probe_workers_;
   std::shared_ptr<std::atomic<uint64_t>> probe_generation_ =
       std::make_shared<std::atomic<uint64_t>>(0);
+  bool storage_healthy_ = true;
 };
 
 }  // namespace crossdesk

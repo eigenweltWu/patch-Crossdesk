@@ -196,7 +196,9 @@ bool SelfHostedProfileStore::Load() {
     active_profile_id_ = doc["active_profile_id"].get<std::string>();
   }
 
-  if (doc.contains("profiles") && doc["profiles"].is_array()) {
+  if (doc.contains("profiles") && !doc["profiles"].is_array()) return false;
+  if (doc.contains("profiles")) {
+    std::vector<SelfHostedProfile> loaded;
     for (const auto& item : doc["profiles"]) {
       if (!item.is_object() || !item.contains("id") || !item["id"].is_string() ||
           !item.contains("host") || !item["host"].is_string() ||
@@ -204,23 +206,28 @@ bool SelfHostedProfileStore::Load() {
           item["port"] < 1 || item["port"] > 65535 ||
           (item.contains("name") && !item["name"].is_string()) ||
           (item.contains("ca_certificate") && !item["ca_certificate"].is_string()))
-        continue;
+        return false;
       const std::string id = item.value("id", std::string{});
       const std::string name = TrimWhitespace(item.value("name", std::string{}));
       const std::string host = TrimWhitespace(item.value("host", std::string{}));
       const int port = item.value("port", 0);
-      if (id.empty() || host.empty() || port < 1 || port > 65535) continue;
+      if (id.empty() || host.empty() || port < 1 || port > 65535) {
+        return false;
+      }
       const bool duplicate_id = std::any_of(
-          profiles_.begin(), profiles_.end(),
+          loaded.begin(), loaded.end(),
           [&](const auto& existing) { return existing.id == id; });
-      if (duplicate_id) continue;
+      if (duplicate_id) {
+        return false;
+      }
       const std::string certificate = item.value("ca_certificate", std::string{});
       std::string canonical_certificate;
       if (!certificate.empty() &&
           !CanonicalPemCertificate(certificate, &canonical_certificate))
-        continue;
-      profiles_.push_back(SelfHostedProfile{id, name, host, port, canonical_certificate});
+        return false;
+      loaded.push_back(SelfHostedProfile{id, name, host, port, canonical_certificate});
     }
+    profiles_ = std::move(loaded);
   }
 
   if (!active_profile_id_.empty() && !FindProfile(active_profile_id_)) {

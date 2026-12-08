@@ -43,7 +43,14 @@ CustomPatchBridge::~CustomPatchBridge() {
 void CustomPatchBridge::Initialize(ConfigCenter& config) {
   store_.SetStoragePath(
       SelfHostedProfileStore::DefaultPathForConfig(config.GetConfigPath()));
-  store_.Load();
+  std::error_code ec;
+  const bool exists = std::filesystem::exists(store_.StoragePath(), ec) && !ec;
+  storage_healthy_ = !ec && (!exists || store_.Load());
+  if (!storage_healthy_) {
+    // Preserve the unreadable file; never synthesize profiles over it.
+    last_signature_.clear();
+    return;
+  }
   store_.SyncWithConfiguredEndpoint(config.GetSignalServerHost(),
                                     config.GetSignalServerPort(),
                                     config.IsSelfHosted());
@@ -179,6 +186,8 @@ slint::SharedString CustomPatchBridge::HandleProfileAction(
     ConfigCenter& config, int language_index, const std::string& op,
     const std::string& id, const std::string& name, const std::string& host,
     const std::string& port, const ProfileActionHooks& hooks) {
+  if (!storage_healthy_) return ToShared(localization::self_hosted_save_failed[
+      localization::detail::ClampLanguageIndex(language_index)]);
   const int lang =
       localization::detail::ClampLanguageIndex(language_index);
   const auto busy = [&]() {
