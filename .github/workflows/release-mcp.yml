@@ -1,0 +1,179 @@
+name: CrossDesk SP MCP packages
+
+on:
+  push:
+    tags:
+      - "sp-*"
+  workflow_dispatch:
+    inputs:
+      source_tag:
+        description: Existing immutable SP tag to build (for example sp-1.0.5)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: crossdesk-sp-mcp-${{ github.event_name == 'workflow_dispatch' && inputs.source_tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPOSITORY: https://github.com/kunkundi/crossdesk.git
+  XMAKE_VERSION: 3.1.1
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      sp_version: ${{ steps.manifest.outputs.sp_version }}
+      upstream_commit: ${{ steps.manifest.outputs.upstream_commit }}
+      minirtc_commit: ${{ steps.manifest.outputs.minirtc_commit }}
+      source_commit: ${{ steps.ref.outputs.source_commit }}
+    steps:
+      - id: validate
+        shell: bash
+        env:
+          SOURCE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.source_tag || github.ref_name }}
+        run: |
+          [[ "$SOURCE_TAG" =~ ^sp-[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'source_tag must match sp-N.N.N' >&2; exit 1; }
+          echo "tag=$SOURCE_TAG" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v5
+        with:
+          ref: refs/tags/${{ steps.validate.outputs.tag }}
+      - id: ref
+        shell: bash
+        run: |
+          echo "source_commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - id: manifest
+        shell: bash
+        env:
+          SOURCE_TAG: ${{ steps.validate.outputs.tag }}
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import os
+          from pathlib import Path
+          manifest = json.loads(Path("sp-version.json").read_text())
+          expected = f"sp-{manifest['sp_version']}"
+          if os.environ["SOURCE_TAG"] != expected:
+              raise SystemExit(f"SP tag must match sp-version.json ({expected})")
+          print(f"sp_version={manifest['sp_version']}")
+          print(f"upstream_commit={manifest['upstream_commit']}")
+          print(f"minirtc_commit={manifest['minirtc_commit']}")
+          PY
+
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: macos-arm64
+            cli_target: darwin-arm64
+            plat: macosx
+            arch: arm64
+          - runner: macos-15-intel
+            target: macos-x64
+            cli_target: darwin-x64
+            plat: macosx
+            arch: x86_64
+          - runner: ubuntu-22.04
+            target: linux-amd64
+            cli_target: linux-x64
+            plat: linux
+            arch: x86_64
+          - runner: windows-2022
+            target: windows-x64
+            cli_target: windows-x64
+            plat: windows
+            arch: x64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    env:
+      SP_VERSION: ${{ needs.prepare.outputs.sp_version }}
+      UPSTREAM_COMMIT: ${{ needs.prepare.outputs.upstream_commit }}
+      MINIRTC_COMMIT: ${{ needs.prepare.outputs.minirtc_commit }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.prepare.outputs.source_commit }}
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          package-manager-cache: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: ${{ env.XMAKE_VERSION }}
+      - name: Configure MSVC
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vsPath) { throw 'Visual Studio C++ tools unavailable' }
+          $previous = @{}
+          Get-ChildItem Env: | ForEach-Object { $previous[$_.Name] = $_.Value }
+          & (Join-Path $vsPath 'Common7/Tools/Launch-VsDevShell.ps1') -Arch amd64 -HostArch amd64 -SkipAutomaticLocation
+          Get-Command cl.exe -ErrorAction Stop | Out-Null
+          Get-ChildItem Env: | Where-Object { $previous[$_.Name] -cne $_.Value } | ForEach-Object {
+            "$($_.Name)=$($_.Value)" | Out-File $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+      - name: Checkout pinned source and apply SP
+        shell: bash
+        run: |
+          git clone "$UPSTREAM_REPOSITORY" crossdesk
+          git -C crossdesk checkout --detach "$UPSTREAM_COMMIT"
+          git -C crossdesk submodule update --init --recursive
+          test "$(git -C crossdesk rev-parse HEAD)" = "$UPSTREAM_COMMIT"
+          test "$(git -C crossdesk -C deps/submodules/minirtc rev-parse HEAD)" = "$MINIRTC_COMMIT"
+          python3 apply_patch.py crossdesk
+      - name: Install Linux build tools
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config autoconf automake libtool nasm yasm zlib1g-dev python3-pip
+      - name: Configure native build
+        working-directory: crossdesk
+        run: |
+          xmake lua .github/scripts/cli-dependency-cache.lua "${{ matrix.plat }}" "${{ matrix.arch }}" "${{ runner.temp }}/crossdesk-cli-config.lua"
+          xmake f -y --import="${{ runner.temp }}/crossdesk-cli-config.lua"
+      - name: Build native CLI
+        working-directory: crossdesk
+        run: xmake build crossdesk-cli
+      - name: Build and package MCP
+        shell: bash
+        run: |
+          cd crossdesk
+          if [[ "$RUNNER_OS" == macOS ]]; then codesign --force --sign - "build/macosx/${{ matrix.arch }}/release/crossdesk-cli"; fi
+          npm --prefix apps/cli run pack:npm
+          npm --prefix apps/mcp ci
+          npm --prefix apps/mcp run build
+          native_archive=$(find build/npm -maxdepth 1 -name "*-${{ matrix.cli_target }}-*.tgz" -type f)
+          test -n "$native_archive" && test "$(printf '%s\n' "$native_archive" | wc -l)" -eq 1
+          native_dir=$(mktemp -d)
+          trap 'rm -rf "$native_dir"' EXIT
+          tar -xzf "$native_archive" -C "$native_dir"
+          native_package_dir="$native_dir/package"
+          if [[ "$RUNNER_OS" == Windows ]]; then native_package_dir=$(cygpath -m "$native_package_dir"); fi
+          npm --prefix apps/mcp run pack:npm -- --native-package-dir "$native_package_dir"
+          mcp_archive=$(find build/npm-mcp -maxdepth 1 -name '*.tgz' -type f)
+          test -n "$mcp_archive" && test "$(printf '%s\n' "$mcp_archive" | wc -l)" -eq 1
+          output="$GITHUB_WORKSPACE/crossdesk-sp-mcp-${{ matrix.target }}-$SP_VERSION.tgz"
+          cp "$mcp_archive" "$output"
+          tar -tzf "$output" > "$native_dir/entries"
+          binary=crossdesk-cli
+          if [[ "$RUNNER_OS" == Windows ]]; then binary=crossdesk-cli.exe; fi
+          grep -Fx "package/native/${{ matrix.cli_target }}/bin/$binary" "$native_dir/entries"
+          grep -Fx 'package/dist/viewer-browser.html' "$native_dir/entries"
+          node --test apps/mcp/tests/sp-routes.test.mjs
+      - uses: actions/upload-artifact@v6
+        with:
+          name: crossdesk-sp-mcp-${{ matrix.target }}-${{ needs.prepare.outputs.sp_version }}
+          path: crossdesk-sp-mcp-${{ matrix.target }}-${{ needs.prepare.outputs.sp_version }}.tgz
+          if-no-files-found: error

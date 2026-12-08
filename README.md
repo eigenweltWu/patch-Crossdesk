@@ -51,6 +51,22 @@ node --test tests/sp-routes.test.mjs
 
 三平台安装包的构建、签名和发布步骤见 [发布说明](RELEASE.md)。
 
+### SP MCP 平台包
+
+桌面和 MCP 分别安装。MCP 的平台包内含路线选择面板和匹配的原生 CLI。请在现有 MCP 的 npm 安装目录运行以下命令，选择与本机处理器对应的 `.tgz`。[下载平台包](https://github.com/eigenweltWu/patch-Crossdesk/releases/latest)
+
+~~~sh
+npm install /absolute/path/crossdesk-sp-mcp-macos-arm64-1.0.5.tgz
+~~~
+
+若 Windows 上注册的 MCP 位于 `%LOCALAPPDATA%\CrossDeskMCP`，可直接在 PowerShell 中安装。
+
+~~~powershell
+npm install --prefix "$env:LOCALAPPDATA\CrossDeskMCP" "$env:USERPROFILE\Downloads\crossdesk-sp-mcp-windows-x64-1.0.5.tgz"
+~~~
+
+安装后重启客户端的 CrossDesk MCP 进程，再打开新面板。已打开的面板及长驻进程会继续使用启动时加载的页面。在“高级设置 → 信令服务器”可选择官方路线、各条自托管路线或自定义地址。
+
 ### 跟进官方版本
 
 ~~~sh
