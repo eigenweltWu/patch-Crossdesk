@@ -1,0 +1,188 @@
+diff --git a/src/api/minirtc.h b/src/api/minirtc.h
+index 5f0bc9affa7da3020fd5f841764316f4a1a2fd4b..3bf615d87ce8a4e6c894318b8a6d220ab2fb549b 100644
+--- a/src/api/minirtc.h
++++ b/src/api/minirtc.h
+@@ -654,6 +654,11 @@ typedef struct {
+   MiniRtcDesktopEncodingMode desktop_encoding_mode;
+ } MiniRtcParams;
+ 
++/// Set the endpoint-specific signaling CA certificate for a peer. The PEM is
++/// copied and must be installed before MiniRtcInit; an empty value removes it.
++MINIRTC_API int MiniRtcSetPeerSignalCertificate(MiniRtcPeerPtr* peer,
++                                                 const void* pem, size_t size);
++
+ /// Parameters updated together by MiniRtcUpdateConnectionParams.
+ /// With {} the codec is H.264, hardware acceleration and TURN are off, and
+ /// desktop encoding uses LowLoad.
+diff --git a/src/pc/peer_connection.cpp b/src/pc/peer_connection.cpp
+index 0358e5255b3e46a7c681e928873c3532e319701e..a44a932d40ef535bbbb89fde2e225dd82345404b 100644
+--- a/src/pc/peer_connection.cpp
++++ b/src/pc/peer_connection.cpp
+@@ -418,7 +418,8 @@ int PeerConnection::Init(PeerConnectionParams params) {
+ 
+   clock_ = std::make_shared<SystemClock>();
+   ws_transport_ = std::make_shared<WsClient>(on_receive_ws_msg_, on_ws_status_,
+-                                             std::move(params.signaling_proxy));
++                                             std::move(params.signaling_proxy),
++                                             params.signal_server_ca ? params.signal_server_ca : "");
+   signal_sender_ = std::make_shared<CallbackSignalSender>(
+       [ws = ws_transport_](const std::string& message) {
+         if (ws->GetStatus() != WsStatus::WsOpened) return -1;
+diff --git a/src/pc/peer_connection.h b/src/pc/peer_connection.h
+index a18683dcd4201d05d038a311061005e62b2297de..241d41278ed8b371ace483c594818236238771a5 100644
+--- a/src/pc/peer_connection.h
++++ b/src/pc/peer_connection.h
+@@ -56,6 +56,7 @@ typedef struct {
+ 
+   std::string signaling_proxy;
+   const char* signal_server_ip;
++  const char* signal_server_ca;
+   int signal_server_port;
+   bool hardware_acceleration;
+   bool native_video_output;
+diff --git a/src/rtc/minirtc_inner.cpp b/src/rtc/minirtc_inner.cpp
+index abdfbf77e52c2da41f9ad144faae23612f8fafb3..af7f88eb9f1c6143165424ee53f064256f1a361a 100644
+--- a/src/rtc/minirtc_inner.cpp
++++ b/src/rtc/minirtc_inner.cpp
+@@ -2,8 +2,11 @@
+ #include "video_frame_rate.h"
+ 
+ #include <cstring>
++#include <cctype>
+ #include <iostream>
+ #include <nlohmann/json.hpp>
++#include <openssl/pem.h>
++#include <openssl/x509.h>
+ 
+ #include "ice_agent.h"
+ #include "log.h"
+@@ -98,6 +101,30 @@ MiniRtcPeerPtr* MiniRtcCreatePeerWithVideoCodec(const MiniRtcParams* params,
+   return peer_ptr;
+ }
+ 
++int MiniRtcSetPeerSignalCertificate(MiniRtcPeerPtr* peer, const void* pem,
++                                    size_t size) {
++  if (!peer || !peer->peer_connection || size >= 16384 || (size && !pem))
++    return -1;
++  if (size) {
++    const std::string value(static_cast<const char*>(pem), size);
++    BIO* bio = BIO_new_mem_buf(value.data(), static_cast<int>(value.size()));
++    X509* cert = bio ? PEM_read_bio_X509(bio, nullptr, nullptr, nullptr) : nullptr;
++    char trailing[256];
++    int count = 0;
++    bool invalid_trailing = false;
++    while (cert && bio && (count = BIO_read(bio, trailing, sizeof(trailing))) > 0)
++      for (int i = 0; i < count; ++i)
++        invalid_trailing |= !std::isspace(static_cast<unsigned char>(trailing[i]));
++    if (cert) X509_free(cert);
++    if (bio) BIO_free(bio);
++    if (!cert || invalid_trailing || value.find("PRIVATE KEY") != std::string::npos)
++      return -1;
++  }
++  peer->signal_server_ca.assign(size ? static_cast<const char*>(pem) : "", size);
++  peer->pc_params.signal_server_ca = peer->signal_server_ca.c_str();
++  return 0;
++}
++
+ MiniRtcPeerPtr* MiniRtcCreatePeerWithSignalingProxy(const MiniRtcParams* params,
+     const char* log_directory, MiniRtcVideoCodec codec, const char* proxy) {
+   char normalized[MiniRtcSignalingProxyCapacity];
+diff --git a/src/rtc/minirtc_inner.h b/src/rtc/minirtc_inner.h
+index 2080c252f08217da841e8962b6deaec0637d961b..52f103882f6a086cded66f2fd5f116451b5b500d 100644
+--- a/src/rtc/minirtc_inner.h
++++ b/src/rtc/minirtc_inner.h
+@@ -12,6 +12,7 @@ using namespace minirtc;
+ struct MiniRtcPeer {
+   PeerConnection* peer_connection;
+   PeerConnectionParams pc_params;
++  std::string signal_server_ca;
+ };
+ 
+-#endif
+\ No newline at end of file
++#endif
+diff --git a/src/ws/ws_client.cpp b/src/ws/ws_client.cpp
+index d28d72967334b9c4e08dc0956c57ab0b9dc8b408..cbc40f81ad99ee9f8fc3bfaa501b1494790154e4 100644
+--- a/src/ws/ws_client.cpp
++++ b/src/ws/ws_client.cpp
+@@ -3,6 +3,7 @@
+ #include <algorithm>
+ #include <chrono>
+ #include <iostream>
++#include <openssl/pem.h>
+ #include <random>
+ #include <thread>
+ #include <vector>
+@@ -23,12 +24,13 @@ std::atomic<uint64_t> next_diagnostic_id{0};
+ #endif
+ 
+ WsClient::WsClient(std::function<void(const std::string&)> on_receive_msg_cb,
+-                   std::function<void(WsStatus)> on_ws_status_cb, std::string proxy_uri)
++                   std::function<void(WsStatus)> on_ws_status_cb, std::string proxy_uri,
++                   std::string ca_certificate)
+     :
+ #ifndef NDEBUG
+       diagnostic_id_(++next_diagnostic_id),
+ #endif
+-      proxy_uri_(std::move(proxy_uri)),
++      proxy_uri_(std::move(proxy_uri)), ca_certificate_(std::move(ca_certificate)),
+       on_receive_msg_(on_receive_msg_cb), on_ws_status_(on_ws_status_cb) {}
+ 
+ namespace {
+@@ -875,6 +877,17 @@ ssl_context_ptr WsClient::OnTlsInit(websocketpp::connection_hdl) {
+                          asio::ssl::verify_fail_if_no_peer_cert);
+ 
+     LoadTlsSystemRootCertificates(ctx->native_handle());
++    if (!ca_certificate_.empty()) {
++      BIO* bio = BIO_new_mem_buf(ca_certificate_.data(),
++                                 static_cast<int>(ca_certificate_.size()));
++      X509* certificate = bio ? PEM_read_bio_X509(bio, nullptr, nullptr, nullptr) : nullptr;
++      auto* store = SSL_CTX_get_cert_store(ctx->native_handle());
++      const bool added = certificate && X509_STORE_add_cert(store, certificate) == 1 &&
++                         X509_STORE_set_flags(store, X509_V_FLAG_PARTIAL_CHAIN) == 1;
++      if (certificate) X509_free(certificate);
++      if (bio) BIO_free(bio);
++      if (!added) throw std::runtime_error("Invalid signaling CA certificate");
++    }
+ 
+     std::weak_ptr<WsClient> weak_self = shared_from_this();
+     ctx->set_verify_callback(
+@@ -886,6 +899,7 @@ ssl_context_ptr WsClient::OnTlsInit(websocketpp::connection_hdl) {
+         });
+   } catch (std::exception& e) {
+     LOG_ERROR("TLS init error: {}", e.what());
++    if (!ca_certificate_.empty()) return {};
+   }
+   return ctx;
+ }
+@@ -902,7 +916,7 @@ bool WsClient::OnTlsVerify(bool preverified,
+ #if defined(__ANDROID__)
+   constexpr bool verify_hostname = true;
+ #else
+-  const bool verify_hostname = !proxy_uri_.empty();
++  const bool verify_hostname = !proxy_uri_.empty() || !ca_certificate_.empty();
+ #endif
+   if (verify_hostname && preverified &&
+       !websocketpp::lib::asio::ssl::host_name_verification(
+diff --git a/src/ws/ws_client.h b/src/ws/ws_client.h
+index 1d61326f0763c35258e064a13766dd458103c450..46ec34a8dd8a20f9c54de4b03bd092bde54ae4f8 100644
+--- a/src/ws/ws_client.h
++++ b/src/ws/ws_client.h
+@@ -55,7 +55,8 @@ namespace minirtc {
+ class WsClient : public std::enable_shared_from_this<WsClient> {
+  public:
+   WsClient(std::function<void(const std::string&)> on_receive_msg_cb,
+-           std::function<void(WsStatus)> on_ws_status_cb, std::string proxy_uri = {});
++           std::function<void(WsStatus)> on_ws_status_cb, std::string proxy_uri = {},
++           std::string ca_certificate = {});
+ 
+   ~WsClient();
+ 
+@@ -186,6 +187,7 @@ class WsClient : public std::enable_shared_from_this<WsClient> {
+   std::mutex shutdown_mtx_;
+ 
+   const std::string proxy_uri_;
++  const std::string ca_certificate_;
+   std::string uri_;
+   std::shared_ptr<CallbackQueue> callbacks_ = std::make_shared<CallbackQueue>();
+   std::thread callback_thread_;

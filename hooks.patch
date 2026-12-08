@@ -1,0 +1,1398 @@
+diff --git a/apps/cli/main.cpp b/apps/cli/main.cpp
+index 15ea38e1e1dc836645c5b465ff295e64daaf372e..f500fd22ede288702c029085a64e0c951eeba117 100644
+--- a/apps/cli/main.cpp
++++ b/apps/cli/main.cpp
+@@ -6,6 +6,7 @@
+ #include <cmath>
+ #include <cstdlib>
+ #include <iostream>
++#include <fstream>
+ #include <stdexcept>
+ #include <terminal_renderer.h>
+ 
+@@ -1148,6 +1149,15 @@ int main(int argc, char **argv) {
+           options.host = value;
+         else if (a == "--port")
+           options.port = number(value, 1, 65535);
++        else if (a == "--ca-file") {
++          std::ifstream cert(value, std::ios::binary);
++          if (!cert) throw std::invalid_argument("cannot read CA certificate");
++          options.ca_certificate.resize(16384);
++          cert.read(options.ca_certificate.data(), options.ca_certificate.size());
++          if (!cert.eof() || cert.bad() || cert.gcount() == 0)
++            throw std::invalid_argument("CA certificate is empty or too large");
++          options.ca_certificate.resize(static_cast<size_t>(cert.gcount()));
++        }
+         else if (a == "--log-dir" && command == "agent")
+           options.log_directory = value;
+         else if (a == "--fps" && command == "view") {
+diff --git a/apps/desktop/src/config_center/config_center.cpp b/apps/desktop/src/config_center/config_center.cpp
+index b95d207024d6eac430f07a508b43798163f893b7..9fe02bb603866a1a9236854812fba71599d4ccb8 100644
+--- a/apps/desktop/src/config_center/config_center.cpp
++++ b/apps/desktop/src/config_center/config_center.cpp
+@@ -2,6 +2,7 @@
+ 
+ #include <algorithm>
+ #include <charconv>
++#include <cctype>
+ #include <chrono>
+ #include <cstring>
+ #include <cstdint>
+@@ -13,6 +14,9 @@
+ #include <vector>
+ 
+ #include "SimpleIni.h"
++#ifdef _WIN32
++#include "self_hosted_profiles.h"
++#endif
+ #include "autostart.h"
+ #include "platform/autostart_backend.h"
+ #include "rd_log.h"
+@@ -33,6 +37,33 @@
+ 
+ namespace crossdesk {
+ 
++#ifdef _WIN32
++namespace {
++std::string SharedCertificateJson(const std::string& host, int port,
++                                  const std::string& pem) {
++  return nlohmann::json{{"host", host}, {"port", port}, {"pem", pem}}.dump();
++}
++bool ReadSharedCertificateJson(const std::string& value, const std::string& host,
++                               int port, std::string* pem) {
++  const auto object = nlohmann::json::parse(value, nullptr, false);
++  if (!object.is_object() || !object.contains("host") || object["host"] != host ||
++      !object.contains("port") || object["port"] != port || !object.contains("pem") ||
++      !object.at("pem").is_string())
++    return false;
++  const auto certificate = object.value("pem", std::string{});
++  if (!certificate.empty() && !SelfHostedProfileStore::IsValidCertificate(certificate)) return false;
++  if (pem) *pem = certificate;
++  return true;
++}
++std::string CompanionCertificate(const std::string& config_path,
++                                 const std::string& host, int port) {
++  SelfHostedProfileStore store(SelfHostedProfileStore::DefaultPathForConfig(config_path));
++  store.Load();
++  return store.CertificateForEndpoint(host, port);
++}
++}  // namespace
++#endif
++
+ struct ConfigCenter::IniStorage : CSimpleIniA {
+   SlintBackendPreference slint_backend = SlintBackendPreference::automatic;
+   std::vector<StartingBitrateCorrection> invalid_start_bitrates;
+@@ -506,11 +537,32 @@ std::string ConfigCenter::ExportSharedHostConfig(std::optional<bool> ip_only,
+   host.SetBoolValue(section_, "enable_ip_direct", enable_ip.value_or(enable_ip_direct_));
+   host.SetBoolValue(section_, "shared_lan_policy", true);
+   host.SetBoolValue(section_, "ip_direct_only", ip_only.value_or(IsIpDirectOnly()));
++#ifdef _WIN32
++  if (enable_self_hosted_) {
++    const auto certificate = SharedSignalCertificate(signal_server_host_, signal_server_port_);
++    host.SetValue(section_, "self_hosted_ca_certificate",
++                  SharedCertificateJson(signal_server_host_, signal_server_port_, certificate).c_str());
++  }
++#endif
+   std::string contents;
+   host.Save(contents);
+   return contents;
+ }
+ 
++#ifdef _WIN32
++std::string ConfigCenter::SharedSignalCertificate(const std::string& host, int port) const {
++  // The desktop owns its companion file (including explicit removal). The
++  // managed service starts from a protected snapshot containing the binding.
++  std::error_code ec;
++  if (std::filesystem::exists(SelfHostedProfileStore::DefaultPathForConfig(config_path_), ec))
++    return CompanionCertificate(config_path_, host, port);
++  const char* raw = ini_->GetValue(section_, "self_hosted_ca_certificate", nullptr);
++  std::string certificate;
++  if (raw && ReadSharedCertificateJson(raw, host, port, &certificate)) return certificate;
++  return {};
++}
++#endif
++
+ int ConfigCenter::ApplySharedHostConfig(const std::string& contents, bool* save_failed,
+                                         bool import_ip_policy, bool apply_lan_availability) {
+   if (save_failed) *save_failed = false;
+@@ -545,6 +597,14 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents, bool* save_
+       kDefaultDisableReceiverPaddingProbing);
+   const bool trusted = host.GetBoolValue(section_, "trusted_devices_only", false);
+   const bool lock = host.GetBoolValue(section_, "lock_on_disconnect", lock_on_disconnect_.load());
++#ifdef _WIN32
++  const char* raw_certificate = host.GetValue(section_, "self_hosted_ca_certificate", nullptr);
++  std::string certificate;
++  if (raw_certificate && (!self_hosted ||
++      !ReadSharedCertificateJson(raw_certificate, server, static_cast<int>(port), &certificate))) return -1;
++  if (!raw_certificate && self_hosted)
++    certificate = CompanionCertificate(config_path_, server, static_cast<int>(port));
++#endif
+   MiniRtcSignalServerAddress address{};
+   if (!IsValidTurnModeValue(turn) || !format ||
+       (self_hosted && (port < 1 || port > 65535 ||
+@@ -561,7 +621,13 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents, bool* save_
+                    {"disable_receiver_padding_probing",
+                     disable_receiver_padding_probing ? "true" : "false"},
+                    {"trusted_devices_only", trusted ? "true" : "false"},
+-                   {"lock_on_disconnect", lock ? "true" : "false"}}) != 0) {
++                   {"lock_on_disconnect", lock ? "true" : "false"}
++#ifdef _WIN32
++                   , {"self_hosted_ca_certificate",
++                      SharedCertificateJson(server, static_cast<int>(port),
++                                           self_hosted ? certificate : "")}
++#endif
++                   }) != 0) {
+     if (save_failed) *save_failed = true;
+     return -1;
+   }
+diff --git a/apps/desktop/src/config_center/config_center.h b/apps/desktop/src/config_center/config_center.h
+index d52c1d3daa504d5add9185c67e461940883fd4b0..4eef5cd4638da710cef9fb4103b03ae90a71768c 100644
+--- a/apps/desktop/src/config_center/config_center.h
++++ b/apps/desktop/src/config_center/config_center.h
+@@ -173,6 +173,11 @@ class ConfigCenter {
+   bool IsPortableServicePromptSuppressed() const;
+   std::string GetLastPresentedRelease() const;
+   std::string GetFileTransferSavePath() const;
++  const std::string& GetConfigPath() const { return config_path_; }
++#ifdef _WIN32
++  // Returns the validated certificate bound to exactly this signaling endpoint.
++  std::string SharedSignalCertificate(const std::string& host, int port) const;
++#endif
+ 
+   int Load(LoadMode mode = LoadMode::RepairFile);
+   int Save();
+diff --git a/apps/desktop/src/gui/application/gui_application.cpp b/apps/desktop/src/gui/application/gui_application.cpp
+index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..4b5cefcf75765197014e721f185470855c28611a 100644
+--- a/apps/desktop/src/gui/application/gui_application.cpp
++++ b/apps/desktop/src/gui/application/gui_application.cpp
+@@ -1,5 +1,6 @@
+ #include "application/gui_application.h"
+ #include "application/login_launch_policy.h"
++#include "config_center/custom_patch_version.h"
+ 
+ #include <SDL3/SDL.h>
+ #include <display_stream_id.h>
+@@ -1763,6 +1764,7 @@ int GuiApplication::Run(bool login_launch) {
+ void GuiApplication::InitializeLogger() { InitLogger(exec_log_path_); }
+ 
+ bool GuiApplication::InitializeSettings() {
++  patch_bridge_.Initialize(*config_center_);
+   settings_.Load();
+   if (!settings_.UpgradeHistory()) return false;
+   settings_.SelectHistoryServer();
+@@ -2239,6 +2241,8 @@ void GuiApplication::ResetSettingsUi(bool gallery_window) {
+   main->set_server_host(signal_server_ip_self_);
+   main->set_server_port(signal_server_port_self_);
+   main->set_self_host_settings_error("");
++  main->set_show_file_transfer_notification(!patch_bridge_.MuteTransferNotifications());
++  SyncCustomPatchUi();
+   main->set_gallery_resolution_index(ui_->gallery.stream_settings.resolution);
+   main->set_gallery_frame_rate_index(ui_->gallery.stream_settings.FrameRateIndex());
+   main->set_gallery_resolution_draft(ui_->gallery.stream_settings.resolution);
+@@ -2717,6 +2721,73 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
+                                    ? UiText(std::to_string(signal_port))
+                                    : slint::SharedString{});
+   });
++  const auto active_certificate = [this] {
++    if (!config_center_->IsSelfHosted()) return std::string{};
++    return patch_bridge_.store().CertificateForEndpoint(
++        config_center_->GetSignalServerHost(), config_center_->GetSignalServerPort());
++  };
++  const auto apply_certificate = [this, active_certificate](const std::string& previous) {
++    SyncCustomPatchUi(true);
++    if (previous == active_certificate()) return slint::SharedString{};
++    if (!PublishSharedIdentity(true))
++      return UiText(localization::self_hosted_save_failed[localization_language_index_]);
++    ApplySettingsFromConfig(true);
++    return slint::SharedString{};
++  };
++  main->on_self_hosted_profile_action(
++      [this, active_certificate, apply_certificate](slint::SharedString op, slint::SharedString id,
++             slint::SharedString name, slint::SharedString host,
++             slint::SharedString port) {
++        const auto previous_route = GetSignalingRoute(*config_center_);
++        const bool clearing = std::string_view(op) == "clear-certificate";
++        const auto previous = clearing ? active_certificate() : std::string{};
++        const auto error = patch_bridge_.HandleProfileAction(
++            *config_center_, localization_language_index_,
++            std::string(op), std::string(id), std::string(name),
++            std::string(host), std::string(port),
++            {
++                [this] {
++                  if (!IdConnectionsAllowed()) return true;
++                  std::lock_guard lock(password_change_mutex_);
++                  return HasActiveSession() || password_change_pending_ ||
++                         credential_recovery_in_progress_;
++                },
++                [this, previous_route] {
++                  if (config_center_->IsSelfHosted()) {
++                    settings_.LoadCachedSelfHostedIdentity();
++                  } else {
++                    settings_.ActivateCachedPublicIdentity();
++                  }
++                  if (!PublishSharedIdentity(true)) return false;
++                  const bool route_changed =
++                      previous_route != GetSignalingRoute(*config_center_);
++                  SyncCustomPatchUi(true);
++                  ApplySettingsFromConfig(route_changed);
++                  SyncCustomPatchUi(true);
++                  SyncMainWindow();
++                  return true;
++                },
++                [this] { SyncCustomPatchUi(true); },
++            });
++        return clearing && error.empty() ? apply_certificate(previous) : error;
++      });
++  main->on_refresh_self_hosted_probes([this] { patch_bridge_.ProbeSavedEndpoints(); });
++  main->on_browse_self_hosted_certificate([this, main, active_certificate, apply_certificate](slint::SharedString id) {
++    const auto* profile = patch_bridge_.store().FindProfile(std::string(id));
++    if (!profile) return;
++    OpenFileDialog(localization_language_index_ == 0 ? "选择服务器证书 (.crt)" : "Select server certificate (.crt)",
++                   [this, main, id = profile->id, host = profile->host, port = profile->port,
++                    active_certificate, apply_certificate](std::string path) {
++                     if (path.empty()) return;
++                     const auto* current = patch_bridge_.store().FindProfile(id);
++                     if (!current || current->host != host || current->port != port) return;
++                     const auto previous = active_certificate();
++                     auto error = patch_bridge_.SetProfileCertificate(
++                         localization_language_index_, id, path);
++                     if (error.empty()) error = apply_certificate(previous);
++                     main->set_self_host_settings_error(error);
++                   });
++  });
+   main->on_cancel_update([this] {
+ #if CROSSDESK_HAS_UPDATER
+     if (updater_ && updater_->busy()) updater_->Cancel();
+@@ -4447,6 +4518,7 @@ void GuiApplication::SyncMainWindow() {
+   ui_->main->set_local_id(UiText(FormatPeerId(client_id_)));
+   ui_->main->set_local_password(password_saved_);
+   ui_->main->set_password_visible(show_password_);
++  SyncCustomPatchUi();
+   {
+     std::lock_guard<std::mutex> lock(password_change_mutex_);
+     ui_->main->set_password_change_pending(password_change_pending_);
+@@ -4508,7 +4580,7 @@ void GuiApplication::SyncMainWindow() {
+         main->set_update_check_status(ui::UpdateCheckStatus::CertificateError);
+         break;
+     }
+-    main->set_current_version(CROSSDESK_VERSION);
++    main->set_current_version(CROSSDESK_VERSION " · SP " CROSSDESK_SP_VERSION);
+     main->set_latest_version(UiText(latest_version_));
+     main->set_release_name(UiText(release_name_));
+     main->set_release_date(UiText(release_date_));
+@@ -6361,6 +6433,12 @@ void GuiApplication::SyncClipboardNotification() {
+   const bool failed = progress.status == Status::Failed;
+   using OfferError = Clipboard::FileOfferError;
+   const bool unavailable = snapshot->offer_error != OfferError::NoError;
++  if (patch_bridge_.MuteTransferNotifications() && !unavailable &&
++      !snapshot->text_error.has_value()) {
++    clipboard_.DismissNotification(snapshot->id);
++    hide();
++    return;
++  }
+   const auto now = std::chrono::steady_clock::now();
+   if (!active && now - snapshot->updated > (failed ? 6s : 3s)) {
+     clipboard_.DismissNotification(snapshot->id); hide(); return;
+@@ -6380,9 +6458,14 @@ void GuiApplication::SyncClipboardNotification() {
+       if (current->transfer.status == Status::Receiving) clipboard_.CancelFileReceive(id);
+       else clipboard_.DismissNotification(id);
+     };
++    const auto dismiss = [this, id = snapshot->id] {
++      clipboard_.DismissNotification(id);
++      if (ui_->clipboard_notification) (*ui_->clipboard_notification)->hide();
++    };
+     component->on_action_requested(action);
+-    component->window().on_close_requested([action] {
+-      action(); return slint::CloseRequestResponse::KeepWindowShown;
++    component->on_dismissed(dismiss);
++    component->window().on_close_requested([dismiss] {
++      dismiss(); return slint::CloseRequestResponse::KeepWindowShown;
+     });
+     if (CanUseGlobalPointerPosition()) {
+       float x = 0, y = 0;
+@@ -6435,6 +6518,7 @@ void GuiApplication::SyncClipboardNotification() {
+   component->set_active(active); component->set_completed(completed); component->set_failed(failed);
+   component->set_action_label(active ? UiText(localization::cancel[localization_language_index_])
+                                      : text("关闭"));
++  patch_bridge_.ApplyClipboardNotificationStrings(component, localization_language_index_);
+   SDL_Rect bounds{};
+   if (!SDL_GetDisplayUsableBounds(ui_->clipboard_notification_display, &bounds)) {
+     ui_->clipboard_notification_display = SDL_GetPrimaryDisplay();
+@@ -6515,6 +6599,22 @@ void GuiApplication::SyncFileTransferNotifications() {
+     return !live.count(item.first) && (notification.info.batch ||
+         notification.presentation.dismissed || notification.presentation.result_seen);
+   });
++  bool has_unfinished_wave = false;
++  for (const auto& [id, notification] : ui_->transfer_notifications) {
++    const auto st = notification.info.status;
++    if (live.count(id) && st != Status::Completed && st != Status::Failed &&
++        st != Status::Cancelled) {
++      has_unfinished_wave = true;
++      break;
++    }
++  }
++  if (patch_bridge_.wave_dismissal().UpdateAndShouldSuppress(
++          has_unfinished_wave, now,
++          patch_bridge_.MuteTransferNotifications())) {
++    for (auto& [_, notification] : ui_->transfer_notifications) {
++      notification.presentation.dismissed = true;
++    }
++  }
+   for (auto& [id, notification] : ui_->transfer_notifications) {
+     auto& info = notification.info;
+     if (!live.count(id) && info.status != Status::Completed &&
+@@ -6585,11 +6685,17 @@ void GuiApplication::SyncFileTransferNotifications() {
+     auto& window = *ui_->transfer_window;
+     RegisterFontAwesome(window->window());
+     const auto dismiss = [this] {
+-      for (const auto id : ui_->visible_transfer_ids)
+-        ui_->transfer_notifications.at(id).presentation.dismissed = true;
+-      (*ui_->transfer_window)->hide();
++      for (auto& [_, notification] : ui_->transfer_notifications)
++        notification.presentation.dismissed = true;
++      patch_bridge_.wave_dismissal().DismissWave(
++          std::chrono::steady_clock::now());
++      if (ui_->transfer_window) (*ui_->transfer_window)->hide();
+     };
+     window->on_dismissed(dismiss);
++    window->on_mute_requested([this, dismiss] {
++      patch_bridge_.SetMuteTransferNotifications(true, ui_->main, ui_->wall);
++      dismiss();
++    });
+     window->on_open_requested([this] {
+       const auto peer = ui_->transfer_details_peer;
+       if (!peer.empty()) OpenFileManager(peer, true);
+@@ -6633,6 +6739,7 @@ void GuiApplication::SyncFileTransferNotifications() {
+   component->set_can_cancel(ids.size() == 1 && !first.batch && !first.receiving &&
+       (first.status == Status::Queued || first.status == Status::Sending));
+   component->set_cancel_text(UiText(localization::cancel[localization_language_index_]));
++  patch_bridge_.ApplyFileTransferNotificationStrings(component, localization_language_index_);
+   auto& window = component->window();
+   const auto size = window.size();
+   const float scale = std::max(window.scale_factor(), 0.01f);
+@@ -6681,6 +6788,12 @@ void GuiApplication::SyncFileTransferNotifications() {
+ 
+ }
+ 
++void GuiApplication::SyncCustomPatchUi(bool sync_settings_draft) {
++  if (!ui_) return;
++  patch_bridge_.SyncWindowModels(ui_->main, ui_->wall, *config_center_,
++                                 self_hosted_id_, sync_settings_draft);
++}
++
+ bool GuiApplication::ValidateSelfHostedSettingsFromUi(bool gallery_window) {
+   auto& main = ui_->Window(gallery_window);
+   const auto input = std::string(main->get_server_host());
+@@ -7127,6 +7240,11 @@ bool GuiApplication::PersistSettingsFromUi(bool gallery_window) {
+   std::strncpy(file_transfer_save_path_buf_, path.c_str(),
+                sizeof(file_transfer_save_path_buf_) - 1);
+   config_center_->SetFileTransferSavePath(path);
++  patch_bridge_.SetMuteTransferNotifications(
++      !main->get_show_file_transfer_notification(), ui_->main, ui_->wall);
++  patch_bridge_.store().SyncWithConfiguredEndpoint(
++      config_center_->GetSignalServerHost(),
++      config_center_->GetSignalServerPort(), config_center_->IsSelfHosted());
+ 
+   if (wall_changed) {
+     ui_->gallery.stream_settings = *wall_settings;
+@@ -7169,6 +7287,11 @@ void GuiApplication::LoadHistoryWorkspace() {
+ }
+ 
+ void GuiApplication::ApplySettingsFromConfig(bool reconnect) {
++  if (config_center_->IsSelfHosted()) {
++    settings_.LoadCachedSelfHostedIdentity();
++  } else {
++    settings_.ActivateCachedPublicIdentity();
++  }
+   const bool changed_history = settings_.SelectHistoryServer();
+   settings_.ApplyPreviewPreference();
+   if (changed_history) {
+diff --git a/apps/desktop/src/gui/application/gui_application.h b/apps/desktop/src/gui/application/gui_application.h
+index 8d502639dce4dc3bb048487704c947d252b55f3e..2ec5ab363f9b7fedfe9a7826f4dd3faff87c7e56 100644
+--- a/apps/desktop/src/gui/application/gui_application.h
++++ b/apps/desktop/src/gui/application/gui_application.h
+@@ -18,6 +18,7 @@
+ #include <remote_action.h>
+ 
+ #include "application/signal_connection_indicator.h"
++#include "features/settings/custom_patch_bridge.h"
+ #include "rendering/video_geometry.h"
+ #include "runtime/cursor_state_provider.h"
+ #include "runtime/cursor_image.h"
+@@ -153,6 +154,7 @@ private:
+ #endif
+   void UpdateLocalization();
+   void ResetSettingsUi(bool gallery_window = false);
++  void SyncCustomPatchUi(bool sync_settings_draft = false);
+   bool SaveClipboardSyncSetting(bool enabled);
+   void SyncMacosModifierSwapSetting();
+   bool ValidateSelfHostedSettingsFromUi(bool gallery_window = false);
+@@ -219,6 +221,7 @@ private:
+   std::atomic<bool> video_present_queued_{false};
+   std::atomic<bool> video_present_enabled_{false};
+   SignalConnectionIndicator signal_connection_indicator_;
++  CustomPatchBridge patch_bridge_;
+ #if (defined(__linux__) && !defined(__OHOS__)) && !defined(__APPLE__)
+   bool use_xwayland_gui_ = false;
+   bool use_x11_custom_titlebar_ = false;
+diff --git a/apps/desktop/src/gui/features/settings/settings_manager.cpp b/apps/desktop/src/gui/features/settings/settings_manager.cpp
+index 11b25e2c856871ee4980ea4d3161e8a26a3b0627..96f4b18acffc69a5d2a299f6cfcbae127d5e1756 100644
+--- a/apps/desktop/src/gui/features/settings/settings_manager.cpp
++++ b/apps/desktop/src/gui/features/settings/settings_manager.cpp
+@@ -452,7 +452,11 @@ int SettingsManager::Load() {
+ 
+   lock.unlock();
+ 
+-  ActivateCachedPublicIdentity();
++  if (owner_.config_center_ && owner_.config_center_->IsSelfHosted()) {
++    LoadCachedSelfHostedIdentity();
++  } else {
++    ActivateCachedPublicIdentity();
++  }
+ 
+   legacy_history_ =
+       std::make_shared<Thumbnail>(owner_.cache_path_ + "/thumbnails/",
+@@ -567,10 +571,13 @@ bool SettingsManager::StagePendingPasswordChange(
+   }
+ 
+   std::lock_guard<std::mutex> lock(cache_mutex_);
++  const bool same_pending_namespace =
++      cache_v3_.pending_self_hosted == self_hosted &&
++      (self_hosted ||
++       (cache_v3_.pending_server_port == server_port &&
++        server_host == cache_v3_.pending_server_host));
+   if (cache_v3_.pending_identity[0] != '\0' &&
+-      (cache_v3_.pending_self_hosted != self_hosted ||
+-       cache_v3_.pending_server_port != server_port ||
+-       server_host != cache_v3_.pending_server_host ||
++      (!same_pending_namespace ||
+        request_id != cache_v3_.pending_request_id)) {
+     LOG_WARN("Refuse to overwrite an unresolved password change");
+     return false;
+@@ -593,10 +600,12 @@ std::string SettingsManager::PendingPasswordChangeIdentity(
+     std::string* request_id) const {
+   std::lock_guard<std::mutex> lock(cache_mutex_);
+   if (request_id) request_id->clear();
+-  if (cache_v3_.pending_identity[0] == '\0' ||
+-      cache_v3_.pending_self_hosted != self_hosted ||
+-      cache_v3_.pending_server_port != server_port ||
+-      server_host != cache_v3_.pending_server_host) {
++  const bool same_pending_namespace =
++      cache_v3_.pending_self_hosted == self_hosted &&
++      (self_hosted ||
++       (cache_v3_.pending_server_port == server_port &&
++        server_host == cache_v3_.pending_server_host));
++  if (cache_v3_.pending_identity[0] == '\0' || !same_pending_namespace) {
+     return {};
+   }
+   if (request_id) *request_id = cache_v3_.pending_request_id;
+diff --git a/apps/desktop/src/gui/runtime/connection_runtime.cpp b/apps/desktop/src/gui/runtime/connection_runtime.cpp
+index 2976f538632209ab086cfe4fd9558860c86c08b8..bb90c00a75dde54dc128722058caacd7b993c2db 100644
+--- a/apps/desktop/src/gui/runtime/connection_runtime.cpp
++++ b/apps/desktop/src/gui/runtime/connection_runtime.cpp
+@@ -10,6 +10,7 @@
+ #include <vector>
+ 
+ #include "localization.h"
++#include "config_center/profile_signaling_peer.h"
+ #include "platform/video_renderer.h"
+ #include "rd_log.h"
+ #include "rendering/video_frame_diagnostics.h"
+@@ -857,8 +858,8 @@ int GuiRuntime::ConnectTo(const std::string& remote_id, const char* password,
+         props->params_.on_receive_video_frame = PeerEventHandler::OnReceiveVideoBuffer;
+         props->peer_events_ = std::make_shared<PeerEventHandler>(*this);
+         props->params_.user_data = props->peer_events_.get();
+-        props->peer_ = MiniRtcCreatePeerWithSignalingProxy(
+-            &props->params_, dll_log_path_.c_str(), preferred_video_codec_,
++        props->peer_ = CreateProfileSignalingPeer(
++            *config_center_, props->params_, dll_log_path_.c_str(), preferred_video_codec_,
+             config_center_->GetSignalingProxy().c_str());
+ 
+         props->connection_status_.store(MiniRtcConnectionStatus::MiniRtcConnectionConnecting);
+diff --git a/apps/desktop/src/gui/runtime/gui_runtime.cpp b/apps/desktop/src/gui/runtime/gui_runtime.cpp
+index 8f7d31b8b3c48e903abd0ea3ce2e58235be01543..a0496441c1a2cfcf36092605b03262ba9e6cf7ae 100644
+--- a/apps/desktop/src/gui/runtime/gui_runtime.cpp
++++ b/apps/desktop/src/gui/runtime/gui_runtime.cpp
+@@ -1,4 +1,5 @@
+ #include "runtime/gui_runtime.h"
++#include "config_center/profile_signaling_peer.h"
+ 
+ #include <SDL3/SDL_timer.h>
+ 
+@@ -515,7 +516,7 @@ int GuiRuntime::CreateConnectionPeer() {
+   if (unattended_host_ && devices_.EnsureCaptureReady() != 0) return -1;
+   {
+     std::unique_lock lock(remote_sessions_mutex_);
+-    peer_ = MiniRtcCreatePeerWithSignalingProxy(&params_, dll_log_path_.c_str(),
++    peer_ = CreateProfileSignalingPeer(*config_center_, params_, dll_log_path_.c_str(),
+         preferred_video_codec_, managed_host_frontend_ ? "" : config_center_->GetSignalingProxy().c_str());
+   }
+   if (peer_) {
+diff --git a/apps/desktop/src/gui/ui/clipboard_file_notification.slint b/apps/desktop/src/gui/ui/clipboard_file_notification.slint
+index 4ceac2c2ce6e814b7d821867099cef04cf9ea8bb..46753c4a975155a917c5ca8903bbef26adf00cb3 100644
+--- a/apps/desktop/src/gui/ui/clipboard_file_notification.slint
++++ b/apps/desktop/src/gui/ui/clipboard_file_notification.slint
+@@ -1,5 +1,5 @@
+-import { DialogSurface, FontAwesomeIcons, IconButton } from "common.slint";
+-import { WorkbenchStyle } from "workbench_controls.slint";
++import { DialogSurface, FontAwesomeIcons, IconButton, ImGuiFontStyle } from "common.slint";
++import { WorkbenchStyle, WorkbenchButton } from "workbench_controls.slint";
+ import { UiSurface } from "ui_surface.slint";
+ 
+ // One quiet, receiving-side card for the whole clipboard selection.
+@@ -15,15 +15,28 @@ export component ClipboardFileNotification inherits Window {
+     in property <string> detail;
+     in property <string> summary;
+     in property <string> action-label;
++    in property <string> dismiss-label: "一键关闭";
+     in property <float> progress;
+     in property <bool> active;
+     in property <bool> completed;
+     in property <bool> failed;
+     in property <bool> unavailable;
+     callback action-requested;
++    callback dismissed;
+     private property <color> tone: root.failed ? #d92d20 : root.completed
+         ? WorkbenchStyle.success : root.active ? WorkbenchStyle.accent : WorkbenchStyle.muted;
+ 
++    forward-focus: key-handler;
++    key-handler := FocusScope {
++        key-pressed(event) => {
++            if event.text == Key.Escape {
++                root.dismissed();
++                return accept;
++            }
++            return reject;
++        }
++    }
++
+     DialogSurface {
+         width: parent.width; height: parent.height;
+         background: WorkbenchStyle.surface;
+@@ -56,18 +69,18 @@ export component ClipboardFileNotification inherits Window {
+         IconButton {
+             x: parent.width - 38px; y: 10px; width: 26px; height: 26px;
+             icon: FontAwesomeIcons.xmark; icon-size: 12px;
+-            tooltip: root.action-label;
++            tooltip: root.dismiss-label;
+             icon-color: WorkbenchStyle.muted;
+             hover-background: WorkbenchStyle.hover-surface;
+             pressed-background: WorkbenchStyle.pressed-surface;
+             accessible-role: button;
+-            accessible-label: root.action-label;
+-            accessible-action-default => { root.action-requested(); }
+-            clicked => { root.action-requested(); }
++            accessible-label: root.dismiss-label;
++            accessible-action-default => { root.dismissed(); }
++            clicked => { root.dismissed(); }
+         }
+         Rectangle {
+             visible: !root.unavailable;
+-            x: 16px; y: 65px; width: parent.width - 32px; height: 4px;
++            x: 16px; y: 63px; width: parent.width - 32px; height: 4px;
+             border-radius: 2px; background: WorkbenchStyle.separator;
+             Rectangle {
+                 x: 0px; y: 0px;
+@@ -76,18 +89,36 @@ export component ClipboardFileNotification inherits Window {
+                 animate width { duration: 120ms; }
+             }
+         }
+-        Text {
+-            x: 16px; y: 80px; width: parent.width - (root.unavailable ? 32px : 82px);
+-            height: root.unavailable ? 28px : 16px;
+-            text: root.summary; color: WorkbenchStyle.muted;
+-            font-size: 11px; overflow: elide; vertical-alignment: center;
+-            wrap: root.unavailable ? word-wrap : no-wrap;
+-        }
+-        Text {
+-            x: parent.width - 64px; y: 80px; width: 48px; height: 16px;
+-            text: root.active || root.completed ? round(root.progress * 100) + "%" : "";
+-            color: root.tone; font-size: 11px; font-weight: 600;
+-            horizontal-alignment: right; vertical-alignment: center;
++        HorizontalLayout {
++            x: 16px; y: 76px; width: parent.width - 32px; height: 24px; spacing: 6px;
++            Text {
++                horizontal-stretch: 1;
++                text: root.summary; color: WorkbenchStyle.muted;
++                font-size: 11px; overflow: elide; vertical-alignment: center;
++                wrap: root.unavailable ? word-wrap : no-wrap;
++            }
++            if !root.unavailable && (root.active || root.completed): Text {
++                text: round(root.progress * 100) + "%";
++                color: root.tone; font-size: 11px; font-weight: 600;
++                vertical-alignment: center;
++            }
++            if root.active: WorkbenchButton {
++                width: 52px; height: 22px;
++                text: root.action-label;
++                text-size: ImGuiFontStyle.body;
++                text-color: WorkbenchStyle.muted;
++                normal-outline-color: UiSurface.edge;
++                clicked => { root.action-requested(); }
++            }
++            WorkbenchButton {
++                width: 64px; height: 22px;
++                text: root.dismiss-label;
++                text-size: ImGuiFontStyle.body;
++                soft: true;
++                primary: true;
++                text-color: WorkbenchStyle.accent;
++                clicked => { root.dismissed(); }
++            }
+         }
+     }
+ }
+diff --git a/apps/desktop/src/gui/ui/crossdesk_ui.slint b/apps/desktop/src/gui/ui/crossdesk_ui.slint
+index ab04747c01fdfba671b5fadccd5797290bd132f8..5cf8c09500919864fcd488146d2b71f9c72d8952 100644
+--- a/apps/desktop/src/gui/ui/crossdesk_ui.slint
++++ b/apps/desktop/src/gui/ui/crossdesk_ui.slint
+@@ -18,5 +18,6 @@ export { GalleryNetworkDevice } from "gallery_network_dialog.slint";
+ export { DeviceGroupOption } from "device_group_dialog.slint";
+ 
+ export { TrustedDeviceEntry, TrustStrings } from "trusted_devices.slint";
++export { SelfHostedProfileEntry, CustomPatchStrings } from "self_hosted_profiles_panel.slint";
+ 
+ export { FileBrowserWindow, BrowserEntry, BrowserTreeEntry, BrowserTask } from "file_browser.slint";
+diff --git a/apps/desktop/src/gui/ui/file_transfer_notification.slint b/apps/desktop/src/gui/ui/file_transfer_notification.slint
+index 7c0c0a382c0359d9d6863ebac6e37241598be84d..a0ecbcca8705d83e993c784f1c1e74843777ef50 100644
+--- a/apps/desktop/src/gui/ui/file_transfer_notification.slint
++++ b/apps/desktop/src/gui/ui/file_transfer_notification.slint
+@@ -21,17 +21,31 @@ export component FileTransferNotification inherits Window {
+     in property <bool> cancelled;
+     in property <bool> can-cancel;
+     in property <string> cancel-text;
++    in property <string> close-text: "一键关闭";
++    in property <string> mute-text: "不再弹出";
+     in property <bool> can-open;
+     callback open-requested;
+     callback dismissed;
++    callback mute-requested;
+     callback cancel-requested;
+ 
++    forward-focus: key-handler;
++    key-handler := FocusScope {
++        key-pressed(event) => {
++            if event.text == Key.Escape {
++                root.dismissed();
++                return accept;
++            }
++            return reject;
++        }
++    }
++
+     DialogSurface {
+         width: parent.width; height: parent.height;
+         background: WorkbenchStyle.surface;
+         outline-color: UiSurface.edge;
+         if root.can-open: TouchArea {
+-            width: parent.width; height: parent.height;
++            width: parent.width; height: parent.height - 36px;
+             mouse-cursor: pointer;
+             clicked => { root.open-requested(); }
+         }
+@@ -53,6 +67,7 @@ export component FileTransferNotification inherits Window {
+         IconButton {
+             x: parent.width - 40px; y: 8px; width: 28px; height: 28px;
+             icon: FontAwesomeIcons.xmark; icon-size: 14px;
++            tooltip: root.close-text;
+             icon-color: WorkbenchStyle.muted;
+             hover-background: WorkbenchStyle.hover-surface;
+             pressed-background: WorkbenchStyle.pressed-surface;
+@@ -93,26 +108,43 @@ export component FileTransferNotification inherits Window {
+             }
+         }
+         HorizontalLayout {
+-            x: 16px; y: 100px; width: parent.width - 32px; height: 24px; spacing: 12px;
++            x: 16px; y: 100px; width: parent.width - 32px; height: 24px; spacing: 6px;
+             Text {
+                 text: root.entry.size; color: WorkbenchStyle.muted;
+                 font-size: ImGuiFontStyle.body; vertical-alignment: center; overflow: elide;
+                 horizontal-stretch: 1;
+             }
+             if root.can-open: IconButton {
+-                width: 28px; height: 24px; horizontal-stretch: 0;
+-                icon: FontAwesomeIcons.arrow-up-right-from-square; icon-size: 13px;
++                width: 26px; height: 24px; horizontal-stretch: 0;
++                icon: FontAwesomeIcons.arrow-up-right-from-square; icon-size: 12px;
+                 tooltip: root.heading; tooltip-above: true;
+                 clicked => { root.open-requested(); }
+             }
+             if root.can-cancel: WorkbenchButton {
+-                width: 72px; height: 24px; horizontal-stretch: 0;
++                width: 56px; height: 24px; horizontal-stretch: 0;
+                 text: root.cancel-text;
+-                text-size: ImGuiFontStyle.base;
++                text-size: ImGuiFontStyle.body;
+                 text-color: WorkbenchStyle.muted;
+                 normal-outline-color: UiSurface.edge;
+                 clicked => { root.cancel-requested(); }
+             }
++            WorkbenchButton {
++                width: 68px; height: 24px; horizontal-stretch: 0;
++                text: root.mute-text;
++                text-size: ImGuiFontStyle.body;
++                text-color: WorkbenchStyle.muted;
++                normal-outline-color: UiSurface.edge;
++                clicked => { root.mute-requested(); }
++            }
++            WorkbenchButton {
++                width: 68px; height: 24px; horizontal-stretch: 0;
++                text: root.close-text;
++                text-size: ImGuiFontStyle.body;
++                soft: true;
++                primary: true;
++                text-color: WorkbenchStyle.accent;
++                clicked => { root.dismissed(); }
++            }
+         }
+     }
+ }
+diff --git a/apps/desktop/src/gui/ui/main_window.slint b/apps/desktop/src/gui/ui/main_window.slint
+index ec51081c59199ad3005742a505ac97e6d9226d49..f2ed1955adcb95a25983ba553bd763cd2f73decd 100644
+--- a/apps/desktop/src/gui/ui/main_window.slint
++++ b/apps/desktop/src/gui/ui/main_window.slint
+@@ -1,6 +1,7 @@
+ import { LinuxTitlebar, LinuxTitlebarStyle } from "linux_titlebar.slint";
+ import { SurfaceSeparator, FlatSurface, UiSurface } from "ui_surface.slint";
+ import { TrustedDevicesDialog, TrustedDeviceEntry, TrustStrings } from "trusted_devices.slint";
++import { SelfHostedProfilesDialog, SelfHostedQuickMenu, SelfHostedProfileEntry, CustomPatchStrings } from "self_hosted_profiles_panel.slint";
+ import { ControllerEntry, ServerPanel, ServerStrings } from "server_window.slint";
+ import { LanStrings } from "lan_strings.slint";
+ import { SpecialSponsorStrip, SponsorDirectory } from "sponsor_strip.slint";
+@@ -1009,6 +1010,14 @@ export component MainWindow inherits Window {
+     in-out property <string> server-host: "";
+     in-out property <string> server-port: "";
+     in-out property <string> self-host-settings-error: "";
++    in property <[SelfHostedProfileEntry]> self-hosted-profiles;
++    in property <string> active-self-hosted-name;
++    in property <string> shared-self-hosted-id;
++    in-out property <bool> show-file-transfer-notification: true;
++    private property <bool> server-quick-menu-open: false;
++    callback self-hosted-profile-action(string, string, string, string, string) -> string;
++    callback refresh-self-hosted-probes;
++    callback browse-self-hosted-certificate(string);
+     in property <bool> settings-session-active: false;
+ 
+     callback copy-local-id() -> bool;
+@@ -1106,7 +1115,7 @@ export component MainWindow inherits Window {
+     in-out property <bool> release-welcome-open: false;
+     // Automatic prompts must not interrupt another dialog or menu.
+     private property <bool> main-unobstructed: !root.gallery-mode
+-        && !root.controller-panel-open && !root.menu-open && !root.settings-open
++        && !root.controller-panel-open && !root.menu-open && !root.server-quick-menu-open && !root.settings-open
+         && !root.self-host-settings-open && !root.about-open && !root.feedback-open
+         && !root.update-dialog-visible && !root.messages-open
+         && !root.confirm-registration && !root.update-confirm-open
+@@ -1378,6 +1387,10 @@ export component MainWindow inherits Window {
+                     if event.text == Key.Escape { root.cancel-settings(); root.settings-open = false; }
+                     return accept;
+                 }
++                if root.server-quick-menu-open {
++                    if event.text == Key.Escape { root.server-quick-menu-open = false; }
++                    return accept;
++                }
+                 return reject;
+             }
+         }
+@@ -2297,6 +2310,28 @@ export component MainWindow inherits Window {
+                         font-size: 11px; font-weight: 500;
+                     }
+                 }
++                if !root.lan-mode && !root.id-connections-blocked: WorkbenchButton {
++                    private property <string> server-pill-text: (root.self-hosted-enabled
++                        ? CustomPatchStrings.self-hosted-prefix() + (root.active-self-hosted-name != "" ? root.active-self-hosted-name : root.server-host)
++                        : CustomPatchStrings.official-badge()) + " ▾";
++                    width: min(180px, max(64px, server-pill-metrics.preferred-width + 18px));
++                    height: 20px;
++                    text: self.server-pill-text;
++                    text-size: 11px;
++                    text-color: root.self-hosted-enabled ? WorkbenchStyle.accent : WorkbenchStyle.muted-text;
++                    normal-background: root.self-hosted-enabled ? #eef4ff : #f4f6f9;
++                    normal-outline-color: UiSurface.edge;
++                    clicked => {
++                        root.menu-open = false;
++                        root.controller-panel-open = false;
++                        root.server-quick-menu-open = !root.server-quick-menu-open;
++                    }
++                    server-pill-metrics := Text {
++                        visible: false;
++                        text: parent.server-pill-text;
++                        font-size: 11px;
++                    }
++                }
+                 if status-bar.show-version: Text {
+                     text: root.current-version;
+                     horizontal-stretch: 0;
+@@ -2426,8 +2461,8 @@ export component MainWindow inherits Window {
+         }
+     }
+ 
+-    // Both toolbar dropdowns dismiss on an outside click.
+-    if !root.gallery-mode && (root.menu-open || root.controller-panel-open): TouchArea {
++    // Toolbar and status-bar dropdowns dismiss on an outside click.
++    if !root.gallery-mode && (root.menu-open || root.controller-panel-open || root.server-quick-menu-open): TouchArea {
+         x: 0px;
+         y: 0px;
+         width: parent.width;
+@@ -2437,6 +2472,9 @@ export component MainWindow inherits Window {
+             if root.controller-panel-open {
+                 root.controller-panel-open = false;
+                 controlled-button.focus();
++            } else if root.server-quick-menu-open {
++                root.server-quick-menu-open = false;
++                focus-sink.focus();
+             } else {
+                 root.menu-open = false;
+                 focus-sink.focus();
+@@ -2444,6 +2482,27 @@ export component MainWindow inherits Window {
+         }
+     }
+ 
++    if !root.gallery-mode && root.server-quick-menu-open: SelfHostedQuickMenu {
++        x: max(12px, parent.width - self.width - 20px);
++        y: max(12px, parent.height - self.height - 34px);
++        z: 10;
++        profiles: root.self-hosted-profiles;
++        self-hosted-enabled: root.self-hosted-enabled;
++        can-switch: !root.settings-session-active && !root.id-connections-blocked;
++        select-official => {
++            root.server-quick-menu-open = false;
++            root.self-hosted-profile-action("select-official", "", "", "", "");
++        }
++        select-profile(id) => {
++            root.server-quick-menu-open = false;
++            root.self-hosted-profile-action("select", id, "", "", "");
++        }
++        open-manager => {
++            root.server-quick-menu-open = false;
++            root.self-host-settings-open = true;
++        }
++    }
++
+     if !root.gallery-mode && root.controller-panel-open: ServerPanel {
+         x: controlled-button.x + controlled-button.width - self.width;
+         y: controlled-button.y + controlled-button.height + 6px;
+@@ -3494,7 +3553,9 @@ export component MainWindow inherits Window {
+                             }
+                             SettingsToggleRow { label: UiStrings.force-relay; checked <=> root.force-relay-enabled; enabled: !root.settings-session-active && !root.ip-only-draft; }
+                             SettingsToggleRow {
+-                                label: UiStrings.self-hosted;
++                                label: root.active-self-hosted-name != ""
++                                    ? UiStrings.self-hosted + " (" + root.active-self-hosted-name + ")"
++                                    : UiStrings.self-hosted;
+                                 label-reserve: self-host-edit.width + 84px;
+                                 checked <=> root.self-hosted-enabled; enabled: !root.settings-session-active && !root.ip-only-draft;
+                                 self-host-edit := SettingsButton {
+@@ -3606,8 +3667,9 @@ export component MainWindow inherits Window {
+                             }
+                         }
+                         SettingsGroup {
+-                            title: GalleryStrings.texts[122]; rows: 2;
++                            title: GalleryStrings.texts[122]; rows: 3;
+                             SettingsToggleRow { label: UiStrings.save-remote-previews; checked <=> root.save-remote-previews; }
++                            SettingsToggleRow { label: CustomPatchStrings.show-transfer-prompt-setting(); checked <=> root.show-file-transfer-notification; }
+                             SettingsRow {
+                                 label: UiStrings.file-save-path; enabled: !root.settings-session-active; divider: false;
+                                 SettingsButton { x: parent.width - 116px; y: 4px; width: 104px; height: 28px; text: root.file-save-path == "" ? UiStrings.default-desktop : root.file-save-path; enabled: !root.settings-session-active; clicked => { root.browse-save-path(); } }
+@@ -3749,44 +3811,23 @@ export component MainWindow inherits Window {
+         action(action, id, key) => { root.trust-action(action, id, key); }
+     }
+ 
+-    if root.self-host-settings-open: Rectangle {
+-        background: #15223835;
++    if root.self-host-settings-open: SelfHostedProfilesDialog {
+         z: 49;
+-        TouchArea { clicked => { focus-sink.focus(); } }
+-        DialogSurface {
+-            x: (parent.width - self.width) / 2;
+-            y: (parent.height - self.height) / 2;
+-            width: min(parent.width - 32px, max(360px, self-host-title.preferred-width + 36px));
+-            height: root.self-host-settings-error == "" ? 266px : 322px;
+-            border-radius: UiRadius.surface; outline-color: UiSurface.edge; background: #f8fafc;
+-            TouchArea { clicked => { focus-sink.focus(); } }
+-            self-host-title := Text {
+-                x: 18px; y: 18px; width: parent.width - 36px; height: 24px;
+-                text: UiStrings.self-hosted-settings; font-size: 16px; font-weight: 600; color: #22324a;
+-                overflow: elide;
+-            }
+-            Text { x: 18px; y: 56px; width: parent.width - 36px; height: 20px; text: UiStrings.server-host; color: #34445a; font-size: 12px; overflow: elide; vertical-alignment: center; }
+-            RoundedLineEdit {
+-                x: 18px; y: 80px; width: parent.width - 36px; height: 30px;
+-                surrounding-background: #f8fafc;
+-                normal-outline-color: UiSurface.edge;
+-                text <=> root.server-host;
+-            }
+-            Text { x: 18px; y: 120px; width: parent.width - 36px; height: 20px; text: UiStrings.server-port; color: #34445a; font-size: 12px; overflow: elide; vertical-alignment: center; }
+-            RoundedLineEdit {
+-                x: 18px; y: 144px; width: parent.width - 36px; height: 30px;
+-                surrounding-background: #f8fafc;
+-                normal-outline-color: UiSurface.edge;
+-                text <=> root.server-port; input-type: InputType.number;
+-            }
+-            if root.self-host-settings-error != "": Text {
+-                x: 18px; y: 186px; width: parent.width - 36px; height: 48px;
+-                text: root.self-host-settings-error; color: #c53e3e; font-size: 11px; wrap: word-wrap;
+-            }
+-            SurfaceSeparator { x: 18px; y: parent.height - 66px; width: parent.width - 36px; height: 1px; outline-color: UiSurface.separator; }
+-            SettingsButton { x: parent.width - 114px; y: parent.height - 50px; width: 92px; primary: true; text: UiStrings.ok; clicked => { if root.save-self-hosted-settings() { root.self-host-settings-open = false; } } }
+-            SettingsButton { x: parent.width - 124px - self.width; y: parent.height - 50px; width: max(80px, self.label-width); text: UiStrings.cancel; clicked => { root.cancel-self-hosted-settings(); root.self-host-settings-open = false; } }
++        profiles: root.self-hosted-profiles;
++        self-hosted-enabled: root.self-hosted-enabled;
++        editable: !root.settings-session-active && !root.ip-only-draft;
++        shared-self-hosted-id: root.shared-self-hosted-id;
++        server-host-label: UiStrings.server-host;
++        server-port-label: UiStrings.server-port;
++        close-label: MessageStrings.close;
++        cancel-label: UiStrings.cancel;
++        error <=> root.self-host-settings-error;
++        profile-action(op, id, name, host, port) => {
++            return root.self-hosted-profile-action(op, id, name, host, port);
+         }
++        browse-certificate(id) => { root.browse-self-hosted-certificate(id); }
++        refresh-probes => { root.refresh-self-hosted-probes(); }
++        close => { root.self-host-settings-open = false; }
+     }
+ 
+     if root.release-welcome-open && root.main-unobstructed: Rectangle {
+diff --git a/apps/desktop/src/platform/windows/gui/application/local_host_application.cpp b/apps/desktop/src/platform/windows/gui/application/local_host_application.cpp
+index e197595e3bba933d0ace6e64673abd1efd714172..5438470bd72ef007ac46280ad4b936a007778363 100644
+--- a/apps/desktop/src/platform/windows/gui/application/local_host_application.cpp
++++ b/apps/desktop/src/platform/windows/gui/application/local_host_application.cpp
+@@ -347,9 +347,13 @@ void GuiApplication::TickLocalHost() {
+         } else if (op == "config") {
+           const auto previous = config_center_->ExportSharedHostConfig();
+           const auto server = GetSignalingRoute(*config_center_);
++          const auto previous_certificate = config_center_->SharedSignalCertificate(
++              config_center_->GetSignalServerHost(), config_center_->GetSignalServerPort());
+           const bool apply_lan = !message.value("keep_lan_policy", false);
+           bool ok = config_center_->ApplySharedHostConfig(message.at("config"), nullptr, false, apply_lan) == 0;
+-          const bool reconnect = server != GetSignalingRoute(*config_center_);
++          const bool reconnect = server != GetSignalingRoute(*config_center_) ||
++              previous_certificate != config_center_->SharedSignalCertificate(
++                  config_center_->GetSignalServerHost(), config_center_->GetSignalServerPort());
+           if (ok && reconnect && HasActiveSession()) {
+             config_center_->ApplySharedHostConfig(previous, nullptr, false, true);
+             ok = false;
+diff --git a/apps/desktop/xmake/targets.lua b/apps/desktop/xmake/targets.lua
+index 25863bad309fc02ce6a9ae2cb11e3d2fff4d5230..0c3c16bcbc02064dd3e8b9a589f38ad663adb138 100644
+--- a/apps/desktop/xmake/targets.lua
++++ b/apps/desktop/xmake/targets.lua
+@@ -221,6 +221,28 @@ function setup_targets()
+         set_default(false)
+         add_files("apps/desktop/tests/connection_status_protocol_test.cpp")
+ 
++    target("sp_certificate_test")
++        set_kind("binary")
++        set_default(false)
++        add_packages("nlohmann_json", "openssl3")
++        add_defines("CROSSDESK_SELF_HOSTED_PROFILES_NO_MINIRTC")
++        add_includedirs("apps/desktop/src")
++        add_files("apps/desktop/tests/sp_certificate_test.cpp",
++            "apps/desktop/src/config_center/self_hosted_profiles.cpp")
++
++    target("sp_latency_test")
++        set_kind("binary")
++        set_default(false)
++        add_packages("asio")
++        add_includedirs("apps/desktop/src",
++            "deps/submodules/minirtc/src/api",
++            "deps/submodules/minirtc/src/common")
++        add_files("apps/desktop/tests/sp_latency_test.cpp",
++            "deps/submodules/minirtc/src/rtc/address_api.cpp")
++        if is_os("windows") then
++            add_syslinks("Ws2_32")
++        end
++
+     target("video_callback_lifetime_test")
+         set_kind("binary")
+         set_default(false)
+@@ -594,7 +616,7 @@ function setup_targets()
+ 
+     target("config_center")
+         set_kind("object")
+-        add_packages("nlohmann_json")
++        add_packages("nlohmann_json", "openssl3")
+         add_deps("rd_log", "autostart")
+         if is_os("linux") then
+             add_deps("linux_runtime_daemon")
+diff --git a/apps/mcp/src/common.ts b/apps/mcp/src/common.ts
+index 3e3bc9a3508758980d8309d36acf3ebca7477bbe..df398b2df65531f960c4d9837ab228ecf903f63d 100644
+--- a/apps/mcp/src/common.ts
++++ b/apps/mcp/src/common.ts
+@@ -1,4 +1,5 @@
+ import { randomBytes, timingSafeEqual } from "node:crypto";
++import { isIP } from "node:net";
+ import { z } from "zod";
+ 
+ export type Data = Record<string, any>;
+@@ -57,11 +58,19 @@ export const videoOptions = z.strictObject({
+   decoder: z.enum(["auto", "software"]).default("auto"),
+ });
+ export type VideoOptions = z.infer<typeof videoOptions>;
+-export const host = z
+-  .string()
+-  .min(1)
+-  .max(253)
+-  .regex(/^[a-zA-Z0-9.:-]+$/);
++// Use MiniRTC's authority and target rules. Only the hostname is case-insensitive.
++export function signalEndpoint(value: string, fallbackPort: number) {
++  if (/[\x00-\x20\x7f\\#]/.test(value)) return undefined;
++  if (isIP(value) === 6) value = "[" + value + "]";
++  const match = /^(?:(?:wss|https):\/\/)?(\[[a-f0-9:.]+\]|[a-z0-9._-]{1,253})(?::(\d+))?([/?].*)?$/i.exec(value);
++  if (!match?.[1] || (match[1].startsWith("[") && !match[1].includes(":"))) return undefined;
++  const port = match[2] === undefined ? fallbackPort : Number(match[2]);
++  const target = match[3] === "/" ? "" : (match[3] ?? "");
++  const server = match[1].toLowerCase() + (target.startsWith("?") ? "/" : "") + target;
++  return Number.isInteger(port) && port >= 1 && port <= 65535 && Buffer.byteLength(server) < 256
++    ? { server, port } : undefined;
++}
++export const host = z.string().max(1024).refine((s) => !!signalEndpoint(s, 9099));
+ export const point = z.strictObject({
+   x: z.number().finite().min(0).max(8192),
+   y: z.number().finite().min(0).max(8192),
+diff --git a/apps/mcp/src/native.ts b/apps/mcp/src/native.ts
+index eb65b9660259478a80c1baa10442c06bbf0f44ed..b60bfdde02eead5089ac3edb3f1a2e093366b81b 100644
+--- a/apps/mcp/src/native.ts
++++ b/apps/mcp/src/native.ts
+@@ -2,10 +2,10 @@ import { spawn, execFile, type ChildProcess } from "node:child_process";
+ import { createRequire } from "node:module";
+ import { dirname, join, resolve } from "node:path";
+ import { promisify } from "node:util";
+-import { existsSync } from "node:fs";
++import { existsSync, writeFileSync, unlinkSync } from "node:fs";
+ import { fileURLToPath } from "node:url";
+ import type { Writable } from "node:stream";
+-import { Failure, type Data, type VideoOptions } from "./common.js";
++import { Failure, signalEndpoint, token, type Data, type VideoOptions } from "./common.js";
+ 
+ export const NATIVE_VERSION = "0.2.0";
+ const run = promisify(execFile);
+@@ -110,7 +110,12 @@ export class NativeClient {
+   private exited = false;
+   private closing?: Promise<void>;
+   constructor(binary: string, server: string, port: number, logs: string,
+-    readonly videoOptions: VideoOptions = { decode_path: "browser", decoder: "auto" }) {
++    readonly videoOptions: VideoOptions = { decode_path: "browser", decoder: "auto" },
++    caCertificate?: string) {
++    const endpoint = signalEndpoint(server, port);
++    if (!endpoint) throw new Failure("INVALID_ARGUMENT");
++    const caFile = caCertificate ? join(logs, `signal-ca-${token()}.crt`) : undefined;
++    if (caFile) writeFileSync(caFile, caCertificate!, { mode: 0o600, flag: "wx" });
+     this.child = spawn(
+       binary,
+       [
+@@ -120,9 +125,10 @@ export class NativeClient {
+         "3",
+         "--video-ws",
+         "--server",
+-        server,
++        endpoint.server,
+         "--port",
+-        String(port),
++        String(endpoint.port),
++        ...(caFile ? ["--ca-file", caFile] : []),
+         "--log-dir",
+         logs,
+       ],
+@@ -133,6 +139,7 @@ export class NativeClient {
+         env: nativeEnvironment(),
+       },
+     );
++    this.child.once("close", () => { if (caFile) { try { unlinkSync(caFile); } catch {} } });
+     this.child.stdout!.on("data", (part: Buffer) => this.receive(part));
+     this.child.stdin!.on("error", () => this.fail());
+     this.child.stdio[3]!.on("error", () => this.fail());
+diff --git a/apps/mcp/src/sessions.ts b/apps/mcp/src/sessions.ts
+index 6e3d77b85bb1436b61c328f66931ce64be4b1420..f6bf18c90d7f2c2a3e1f83de5f62cfa014228fe8 100644
+--- a/apps/mcp/src/sessions.ts
++++ b/apps/mcp/src/sessions.ts
+@@ -450,15 +450,27 @@ export class Sessions {
+     if (!!p.device_alias === !!p.device_id)
+       throw new Failure("SELECT_ONE_DEVICE");
+     const config = await this.store.config();
+-    const d: Device = p.device_alias
+-      ? { ...(await this.store.device(p.device_alias)) }
++    const saved = p.device_alias ? await this.store.device(p.device_alias) : undefined;
++    const endpointOverride = !!saved && (p.server !== undefined || p.port !== undefined);
++    if (endpointOverride && (p.server === undefined || p.port === undefined))
++      throw new Failure("INVALID_ARGUMENT");
++    const endpointChanged = !!saved && endpointOverride &&
++      (p.server !== saved.server || p.port !== saved.port);
++    if (endpointChanged && p.save_device)
++      throw new Failure("SAVE_DEVICE_REQUIRED");
++    const d: Device = saved
++      ? (endpointChanged
++        // An alias identifies a device, not a server.  A changed endpoint is
++        // a new trust boundary: never carry its auth or cached credentials.
++        ? { alias: saved.alias, device_id: saved.device_id, server: p.server!, port: p.port! }
++        : { ...saved })
+       : {
+           alias: p.label ?? p.device_id!,
+           device_id: p.device_id!,
+           server: p.server ?? config.server,
+           port: p.port ?? config.port,
+         };
+-    if (p.device_alias && (p.server || p.port || p.label))
++    if (p.device_alias && p.label)
+       throw new Failure("INVALID_ARGUMENT");
+     if ((p.remember_password || p.remember_unlock_password || p.persistent_authorization) && !p.save_device)
+       throw new Failure("SAVE_DEVICE_REQUIRED");
+@@ -466,6 +478,8 @@ export class Sessions {
+       throw new Failure("UNLOCK_CREDENTIAL_REQUIRED");
+     if (p.unlock_password && !p.remember_unlock_password)
+       throw new Failure("SAVE_UNLOCK_REQUIRED");
++    if (endpointChanged && !p.password)
++      throw new Failure("AUTH_REQUIRED");
+     let password = p.password ?? (await this.store.password(d));
+     p.password = undefined;
+     // Persist only after successful authentication, avoiding poisoned saved passwords.
+@@ -546,6 +560,7 @@ export class Sessions {
+         d.port,
+         logs,
+         this.videoOptions ?? (await this.store.config()).video,
++        await this.store.endpointCertificate(d.server, d.port),
+       );
+       const s: Session = session = {
+         id: sessionId,
+diff --git a/apps/mcp/src/store.ts b/apps/mcp/src/store.ts
+index 9b68be045d3c92a13e7763f33ebfba4b20bdd427..daa580e328065d5f45093779c049c25a18cb15f2 100644
+--- a/apps/mcp/src/store.ts
++++ b/apps/mcp/src/store.ts
+@@ -14,6 +14,7 @@ import { z } from "zod";
+ import {
+   alias,
+   host,
++  signalEndpoint,
+   mode,
+   panel,
+   videoOptions,
+@@ -48,6 +49,14 @@ const configSchema = z.strictObject({
+   devices: z.array(deviceSchema).max(256),
+ });
+ export type Config = z.infer<typeof configSchema>;
++const profileSchema = z.object({
++  id: z.string().min(1).max(128),
++  name: z.string().max(256).default(""),
++  host,
++  port: z.int().min(1).max(65535),
++  ca_certificate: z.string().optional(),
++});
++type Route = { id: string; label: string; server: string; port: number; official: boolean };
+ export class DeviceStore {
+   readonly directory: string;
+   readonly file: string;
+@@ -82,6 +91,79 @@ export class DeviceStore {
+       unlock_credential_provider: d.unlock_credential ?? "none",
+     }));
+   }
++  private desktopDirectory() {
++    const explicit = process.env.CROSSDESK_DESKTOP_CONFIG_DIR;
++    if (explicit) return resolve(explicit);
++    if (process.env.CROSSDESK_PORTABLE_ROOT)
++      return join(resolve(process.env.CROSSDESK_PORTABLE_ROOT), "data");
++    if (process.platform === "win32")
++      return join(process.env.LOCALAPPDATA ?? join(homedir(), "AppData", "Local"), "CrossDesk", "cache");
++    const cache = process.env.XDG_CACHE_HOME;
++    return join(cache?.startsWith("/") ? cache : join(homedir(), ".cache"), "CrossDesk");
++  }
++  private async desktopProfiles() {
++    const records = [];
++    let activeId: string | undefined;
++    try {
++      const file = join(this.desktopDirectory(), "crossdesk_ext_settings.json");
++      const raw = JSON.parse(await readFile(file, "utf8"));
++      activeId = typeof raw.active_profile_id === "string" ? raw.active_profile_id : undefined;
++      for (const item of Array.isArray(raw.profiles) ? raw.profiles : []) {
++        const result = profileSchema.safeParse(item);
++        if (result.success) records.push(result.data);
++      }
++    } catch { /* Optional for MCP-only and older desktop installations. */ }
++    return { records, activeId };
++  }
++  async routes(config?: Config) {
++    const official: Route = { id: "official", label: "官方服务器", server: "api.crossdesk.cn", port: 9099, official: true };
++    const routes = [official];
++    const { records, activeId } = await this.desktopProfiles();
++    for (const item of records) {
++      if (routes.some(r => r.id === item.id)) continue;
++      const endpoint = signalEndpoint(item.host, item.port)!;
++      routes.push({ ...endpoint, id: item.id, label: item.name.trim() || item.host, official: false });
++    }
++    let followApp = false;
++    const fallback = config ?? await this.config();
++    let defaults = { server: fallback.server, port: fallback.port };
++    try {
++      const ini = await readFile(join(this.desktopDirectory(), "config.ini"), "utf8");
++      const settings = new Map<string, string>();
++      let inSettings = false;
++      for (const line of ini.split(/\r?\n/)) {
++        const section = /^\s*\[([^\]]+)\]\s*$/.exec(line);
++        if (section?.[1]) { inSettings = section[1].toLowerCase() === "settings"; continue; }
++        if (!inSettings) continue;
++        const key = /^\s*(\w+)\s*=\s*(.*?)\s*$/.exec(line);
++        if (key?.[1] && key[2] !== undefined) settings.set(key[1].toLowerCase(), key[2]);
++      }
++      const enabled = settings.get("enable_self_hosted");
++      if (enabled !== undefined) {
++        followApp = true;
++        defaults = { server: official.server, port: official.port };
++        if (/^(true|1|yes|on)$/i.test(enabled)) {
++          const selected = signalEndpoint(settings.get("signal_server_host") ?? "", Number(settings.get("signal_server_port")));
++          const active = routes.find(r => r.id === activeId);
++          if (selected) {
++            defaults = selected;
++            if (!routes.some(r => r.server === selected.server && r.port === selected.port))
++              routes.push({ ...selected, id: "configured-endpoint", label: selected.server, official: false });
++          } else if (active) defaults = { server: active.server, port: active.port };
++        }
++      }
++    } catch { /* No desktop settings: keep the MCP server and port. */ }
++    return { routes, defaults, followApp };
++  }
++  async endpointCertificate(server: string, port: number): Promise<string | undefined> {
++    const endpoint = signalEndpoint(server, port);
++    if (!endpoint || (endpoint.server === "api.crossdesk.cn" && endpoint.port === 9099)) return;
++    const { records } = await this.desktopProfiles();
++    return records.find(item => {
++      const candidate = signalEndpoint(item.host, item.port);
++      return candidate?.server === endpoint.server && candidate.port === endpoint.port;
++    })?.ca_certificate || undefined;
++  }
+   async device(name: string): Promise<Device> {
+     const d = (await this.config()).devices.find((d) => d.alias === name);
+     if (!d) throw new Failure("DEVICE_NOT_FOUND");
+diff --git a/apps/mcp/src/ui-actions.ts b/apps/mcp/src/ui-actions.ts
+index 4e45e7ef7e9fefc45d50fcfe542cb51ef19aff87..985a49331d9259df6326d5ade04be301bfa24c16 100644
+--- a/apps/mcp/src/ui-actions.ts
++++ b/apps/mcp/src/ui-actions.ts
+@@ -42,9 +42,10 @@ export async function uiAction(
+       return sessions.describe(view);
+     case "devices": {
+       const config = await sessions.store.config();
++      const routes = await sessions.store.routes(config);
+       return {
+         devices: await sessions.store.list(),
+-        defaults: { server: config.server, port: config.port },
++        ...routes,
+       };
+     }
+     case "status":
+diff --git a/apps/mcp/ui/viewer.ts b/apps/mcp/ui/viewer.ts
+index c2900917549c891cccea25956a1885019a619037..90c77acf749d20ea2e498ea9e2f397220c2123c1 100644
+--- a/apps/mcp/ui/viewer.ts
++++ b/apps/mcp/ui/viewer.ts
+@@ -53,6 +53,7 @@ root.innerHTML = `
+           <div id="saved-unlock-field" hidden><label for="saved-unlock-password">系统锁屏密码</label><input id="saved-unlock-password" type="password" autocomplete="off" maxlength="256"></div>
+         </details>
+         <details id="advanced"><summary>高级设置</summary>
++          <label for="route">信令服务器</label><select id="route"><option value="">自定义服务器</option></select>
+           <label for="server">服务器</label><input id="server" value="api.crossdesk.cn" autocomplete="off">
+           <div class="row"><div><label for="port">端口</label><input id="port" type="number" min="1" max="65535" value="9099"></div><div><label for="display">显示器索引</label><input id="display" type="number" min="0" max="63" value="0"></div></div>
+         </details>
+@@ -119,6 +120,9 @@ let app: App | undefined;
+ let context: Data | undefined;
+ let status: Data = {};
+ let savedDevices: Data[] = [];
++let routes: Data[] = [];
++let followAppRoute = false;
++let defaultRoute: Data = { server: "api.crossdesk.cn", port: 9099 };
+ let controlBusy = false;
+ let unlockBusy = false;
+ let unlockRequestId: string | undefined;
+@@ -312,10 +316,11 @@ function check(result: Data): Data {
+ }
+ async function devices() {
+   const result = await invoke("devices");
+-  if (!started && result.defaults) {
+-    input("server").value = result.defaults.server;
+-    input("port").value = String(result.defaults.port);
+-  }
++  if (result.defaults) defaultRoute = result.defaults;
++  followAppRoute = !!result.followApp;
++  routes = result.routes ?? [];
++  select("route").replaceChildren(new Option("自定义服务器", ""));
++  for (const route of routes) select("route").add(new Option(route.label, route.id));
+   const chosen = select("device").value || context?.device_alias || "";
+   select("device").replaceChildren(new Option("连接新设备", ""));
+   savedDevices = result.devices ?? [];
+@@ -334,12 +339,37 @@ function deviceChanged() {
+   const saved = !!select("device").value;
+   element("new-device").hidden = saved;
+   element("new-device-label").hidden = saved;
+-  input("server").disabled = input("port").disabled = saved;
+-  input("password").placeholder = saved
+-    ? "留空使用已保存的密码"
+-    : "输入远端访问密码";
++  const device = savedDevices.find(item => item.device_alias === select("device").value);
++  const endpoint = device && !followAppRoute ? device : defaultRoute;
++  input("server").value = endpoint.server;
++  input("port").value = String(endpoint.port);
++  updateEndpointFields();
++}
++function updateEndpointFields() {
++  const server = input("server").value;
++  const port = Number(input("port").value);
++  select("route").value = routes.find(r => r.server === server && r.port === port)?.id ?? "";
++  const device = savedDevices.find(d => d.device_alias === select("device").value);
++  const changed = !!device && (device.server !== server || device.port !== port);
++  input("save").disabled = changed;
++  if (changed) input("save").checked = false;
++  input("save").dispatchEvent(new Event("change"));
++  input("password").placeholder = device && !changed ? "留空使用已保存的密码" : "输入远端访问密码";
++  input("password").value = "";
+ }
+ select("device").onchange = deviceChanged;
++select("route").onchange = () => {
++  const route = routes.find(r => r.id === select("route").value);
++  if (route) {
++    input("server").value = route.server;
++    input("port").value = String(route.port);
++    updateEndpointFields();
++  } else {
++    input("server").focus();
++    input("server").select();
++  }
++};
++for (const name of ["server", "port"]) input(name).oninput = updateEndpointFields;
+ input("save").onchange = () => {
+   for (const name of ["remember", "remember-unlock", "authorize"]) {
+     input(name).disabled = !input("save").checked;
+@@ -564,7 +594,7 @@ async function connect() {
+     remember_unlock_password: input("remember-unlock").checked,
+     persistent_authorization: input("authorize").checked,
+     ...(saved
+-      ? { device_alias: saved }
++      ? { device_alias: saved, server: input("server").value, port: Number(input("port").value) }
+       : {
+           device_id: input("device-id").value.replace(/\s/g, ""),
+           server: input("server").value,
+diff --git a/libs/controller/include/controller_session.h b/libs/controller/include/controller_session.h
+index d300848997be2b42e91b99c8ead116cbcc78270a..6d383dbd9a1e84a2cf01ab1756a24e25dd3642be 100644
+--- a/libs/controller/include/controller_session.h
++++ b/libs/controller/include/controller_session.h
+@@ -55,6 +55,7 @@ private:
+ };
+ struct SessionOptions {
+   std::string host = "api.crossdesk.cn", log_directory;
++  std::string ca_certificate;
+   int port = 9099, display = 0, fps = 8;
+   int preview_width = 1920, preview_height = 1080;
+   int quality = 2, max_bitrate_bps = 6000000;
+diff --git a/libs/controller/src/controller_session.cpp b/libs/controller/src/controller_session.cpp
+index 5b7ff80b2ea48dbadab630a544109df19fc7ab72..c2bc99cbec64d9c24c6af59e32fa479252d2f349 100644
+--- a/libs/controller/src/controller_session.cpp
++++ b/libs/controller/src/controller_session.cpp
+@@ -167,6 +167,13 @@ void ControllerSession::Connect(SessionOptions options, std::string device,
+     Fail("media_initialization_failed");
+     return;
+   }
++  if (!options_.ca_certificate.empty() &&
++      MiniRtcSetPeerSignalCertificate(peer_, options_.ca_certificate.data(),
++                                      options_.ca_certificate.size()) != 0)
++  {
++    MiniRtcDestroyPeer(&peer_);
++    throw std::invalid_argument("invalid signaling CA certificate");
++  }
+   MiniRtcAddAudioStream(peer_, kAudioStream);
+   MiniRtcAddDataStream(peer_, kDataStream, false);
+   for (auto stream : {kMouseStream, kKeyboardStream, kControlStream})

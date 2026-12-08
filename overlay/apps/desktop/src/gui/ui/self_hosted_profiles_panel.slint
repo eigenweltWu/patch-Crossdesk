@@ -1,0 +1,667 @@
+import { SettingsDialog, SettingsButton } from "settings_controls.slint";
+import { WorkbenchStyle } from "workbench_controls.slint";
+import { ScrollView } from "std-widgets.slint";
+import { FlatSurface, SurfaceSeparator, UiSurface } from "ui_surface.slint";
+import { UiRadius } from "ui_radius.slint";
+import { RoundedLineEdit } from "rounded_line_edit.slint";
+import { FontAwesomeIcons, ControlStyle } from "common.slint";
+import { GalleryStrings } from "device_strings.slint";
+
+export struct SelfHostedProfileEntry {
+    id: string,
+    name: string,
+    host: string,
+    port: string,
+    endpoint: string,
+    active: bool,
+    latency: string,
+    latency-status: string,
+    certificate-status: string,
+}
+
+export global CustomPatchStrings {
+    public pure function tx(zh-hans: string, zh-hant: string, en: string, ru: string) -> string {
+        if GalleryStrings.language == 0 { return zh-hans; }
+        if GalleryStrings.language == 3 { return zh-hant; }
+        if GalleryStrings.language == 2 { return ru; }
+        return en;
+    }
+
+    public pure function dialog-title() -> string {
+        return self.tx("自托管多配置管理", "自託管多組態管理", "Self-Hosted Profiles", "Профили своих серверов");
+    }
+    public pure function shared-identity-hint(local-id: string) -> string {
+        if local-id != "" {
+            return self.tx(
+                "所有自托管配置共用同一本机 ID 与密码（当前自托管 ID：" + local-id + "）",
+                "所有自託管組態共用同一本機 ID 與密碼（目前自託管 ID：" + local-id + "）",
+                "All self-hosted profiles share the same local ID & password (ID: " + local-id + ")",
+                "Все профили используют единый локальный ID и пароль (ID: " + local-id + ")"
+            );
+        }
+        return self.tx(
+            "所有自托管配置均共用同一套本机 ID 与连接密码，可随时一键切换。",
+            "所有自託管組態均共用同一套本機 ID 與連線密碼，可隨時一鍵切換。",
+            "All self-hosted profiles share the same local ID and password.",
+            "Все профили используют один и тот же локальный ID и пароль."
+        );
+    }
+    public pure function official-server() -> string {
+        return self.tx("官方默认服务器", "官方預設伺服器", "Official Default Server", "Официальный сервер");
+    }
+    public pure function official-badge() -> string {
+        return self.tx("官方服务", "官方服務", "Official", "Офиц.");
+    }
+    public pure function self-hosted-prefix() -> string {
+        return self.tx("自托管 · ", "自託管 · ", "Self-hosted · ", "Свой · ");
+    }
+    public pure function active-badge() -> string {
+        return self.tx("当前使用", "目前使用", "Active", "Активен");
+    }
+    public pure function selected-badge() -> string {
+        return self.tx("待启用", "待啟用", "Selected", "Выбран");
+    }
+    public pure function use-now() -> string {
+        return self.tx("切换", "切換", "Switch", "Выбрать");
+    }
+    public pure function edit-label() -> string {
+        return self.tx("编辑", "編輯", "Edit", "Изменить");
+    }
+    public pure function delete-label() -> string {
+        return self.tx("删除", "刪除", "Delete", "Удалить");
+    }
+    public pure function add-profile() -> string {
+        return self.tx("新增自托管配置", "新增自託管組態", "Add Profile", "Добавить профиль");
+    }
+    public pure function edit-profile() -> string {
+        return self.tx("编辑自托管配置", "編輯自託管組態", "Edit Profile", "Изменить профиль");
+    }
+    public pure function profile-name-label() -> string {
+        return self.tx("配置名称（选填）", "組態名稱（選填）", "Profile name (optional)", "Имя профиля (необяз.)");
+    }
+    public pure function profile-name-placeholder() -> string {
+        return self.tx("例如：公司内网 / 家里公网", "例如：公司內網 / 家裡公網", "e.g. Office LAN / Home WAN", "Напр.: Офис / Дом");
+    }
+    public pure function save-only() -> string {
+        return self.tx("仅保存", "僅儲存", "Save", "Сохранить");
+    }
+    public pure function save-and-switch() -> string {
+        return self.tx("保存并启用", "儲存並啟用", "Save & Use", "Сохранить и вкл.");
+    }
+    public pure function manage-profiles() -> string {
+        return self.tx("管理自托管配置…", "管理自託管組態…", "Manage self-hosted profiles…", "Управление профилями…");
+    }
+    public pure function empty-profiles() -> string {
+        return self.tx("尚未添加自托管配置，请在下方填写并保存。", "尚未新增自託管組態，請在下方填寫並儲存。", "No self-hosted profiles yet. Add one below.", "Профили ещё не добавлены.");
+    }
+    public pure function close-transfer-prompt() -> string {
+        return self.tx("一键关闭", "一鍵關閉", "Close", "Закрыть");
+    }
+    public pure function mute-transfer-prompt() -> string {
+        return self.tx("不再弹出", "不再彈出", "Don't show", "Не показывать");
+    }
+    public pure function show-transfer-prompt-setting() -> string {
+        return self.tx("显示文件传输提示框", "顯示檔案傳輸提示框", "Show file transfer popup", "Всплывающее окно передачи файлов");
+    }
+    public pure function latency-pending() -> string { return self.tx("测试中…", "測試中…", "Checking…", "Проверка…"); }
+    public pure function latency-failed() -> string { return self.tx("不可达", "無法連線", "Unreachable", "Недоступен"); }
+    public pure function latency-ms(value: string) -> string { return "TCP · " + value + " ms"; }
+    public pure function certificate-label() -> string { return self.tx("证书管理", "憑證管理", "Import certificate", "Импорт сертификата"); }
+    public pure function certificate-none() -> string { return self.tx("未配置自定义证书", "未設定自訂憑證", "System certificate", "Системный сертификат"); }
+    public pure function certificate-ready() -> string { return self.tx("已信任自定义证书", "已信任自訂憑證", "Custom certificate trusted", "Пользовательский сертификат доверен"); }
+    public pure function certificate-remove() -> string { return self.tx("移除", "移除", "Remove", "Удалить"); }
+}
+
+export component SelfHostedQuickMenu inherits FlatSurface {
+    in property <[SelfHostedProfileEntry]> profiles;
+    in property <bool> self-hosted-enabled: false;
+    in property <bool> can-switch: true;
+    callback select-official();
+    callback select-profile(string);
+    callback open-manager();
+
+    width: 248px;
+    height: menu-layout.preferred-height;
+    background: WorkbenchStyle.surface;
+    outline-color: UiSurface.edge;
+    border-radius: UiRadius.menu;
+    TouchArea { }
+
+    menu-layout := VerticalLayout {
+        padding: 6px;
+        spacing: 2px;
+
+        official-row := Rectangle {
+            height: 30px;
+            border-radius: UiRadius.control;
+            background: !root.can-switch ? transparent
+                : official-touch.pressed ? WorkbenchStyle.pressed-surface
+                : official-touch.has-hover ? WorkbenchStyle.hover-surface
+                : !root.self-hosted-enabled ? #eef5fd : transparent;
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 8px;
+                Text {
+                    width: 14px;
+                    text: !root.self-hosted-enabled ? FontAwesomeIcons.check : "";
+                    font-family: "Font Awesome 6 Free";
+                    font-weight: 900;
+                    font-size: 11px;
+                    color: WorkbenchStyle.accent;
+                    vertical-alignment: center;
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    text: CustomPatchStrings.official-server();
+                    font-size: 12px;
+                    font-weight: !root.self-hosted-enabled ? 600 : 400;
+                    color: !root.can-switch ? WorkbenchStyle.muted : WorkbenchStyle.text;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+            official-touch := TouchArea {
+                enabled: root.can-switch;
+                mouse-cursor: pointer;
+                clicked => { root.select-official(); }
+            }
+        }
+
+        for profile in root.profiles: Rectangle {
+            height: 36px;
+            border-radius: UiRadius.control;
+            background: !root.can-switch ? transparent
+                : row-touch.pressed ? WorkbenchStyle.pressed-surface
+                : row-touch.has-hover ? WorkbenchStyle.hover-surface
+                : (root.self-hosted-enabled && profile.active) ? #eef5fd : transparent;
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 8px;
+                Text {
+                    width: 14px;
+                    text: (root.self-hosted-enabled && profile.active) ? FontAwesomeIcons.check : "";
+                    font-family: "Font Awesome 6 Free";
+                    font-weight: 900;
+                    font-size: 11px;
+                    color: WorkbenchStyle.accent;
+                    vertical-alignment: center;
+                }
+                VerticalLayout {
+                    horizontal-stretch: 1;
+                    alignment: center;
+                    spacing: 1px;
+                    Text {
+                        text: profile.name;
+                        font-size: 12px;
+                        font-weight: (root.self-hosted-enabled && profile.active) ? 600 : 400;
+                        color: !root.can-switch ? WorkbenchStyle.muted : WorkbenchStyle.text;
+                        overflow: elide;
+                    }
+                    if profile.endpoint != profile.name: Text {
+                        text: profile.endpoint;
+                        font-size: 10px;
+                        color: WorkbenchStyle.muted;
+                        overflow: elide;
+                    }
+                }
+            }
+            row-touch := TouchArea {
+                enabled: root.can-switch;
+                mouse-cursor: pointer;
+                clicked => { root.select-profile(profile.id); }
+            }
+        }
+
+        Rectangle {
+            height: 7px;
+            SurfaceSeparator {
+                x: 6px; y: 3px;
+                width: parent.width - 12px;
+                height: 1px;
+                outline-color: UiSurface.separator;
+            }
+        }
+
+        manage-row := Rectangle {
+            height: 30px;
+            border-radius: UiRadius.control;
+            background: manage-touch.pressed ? WorkbenchStyle.pressed-surface
+                : manage-touch.has-hover ? WorkbenchStyle.hover-surface : transparent;
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 8px;
+                Text {
+                    width: 14px;
+                    text: FontAwesomeIcons.pen;
+                    font-family: "Font Awesome 6 Free";
+                    font-weight: 900;
+                    font-size: 11px;
+                    color: ControlStyle.icon;
+                    vertical-alignment: center;
+                }
+                Text {
+                    horizontal-stretch: 1;
+                    text: CustomPatchStrings.manage-profiles();
+                    font-size: 12px;
+                    color: WorkbenchStyle.accent;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+            }
+            manage-touch := TouchArea {
+                mouse-cursor: pointer;
+                clicked => { root.open-manager(); }
+            }
+        }
+    }
+}
+
+export component SelfHostedProfilesDialog inherits Rectangle {
+    in property <[SelfHostedProfileEntry]> profiles;
+    in property <bool> self-hosted-enabled: false;
+    in property <bool> editable: true;
+    in property <string> shared-self-hosted-id;
+    in property <string> server-host-label: "Server address";
+    in property <string> server-port-label: "Signaling port";
+    in property <string> close-label: "Close";
+    in property <string> cancel-label: "Cancel";
+    in-out property <string> error;
+
+    private property <bool> editor-open: root.profiles.length == 0;
+    private property <string> editing-id: "";
+    private property <string> draft-name: "";
+    private property <string> draft-host: "";
+    private property <string> draft-port: "9099";
+
+    // op: "select-official" | "select" | "save" | "save-and-use" | "delete"
+    // returns empty string on success, or localized error text on failure.
+    callback profile-action(string, string, string, string, string) -> string;
+    callback browse-certificate(string);
+    callback refresh-probes();
+    callback close();
+
+    public function begin-add() {
+        root.editing-id = "";
+        root.draft-name = "";
+        root.draft-host = "";
+        root.draft-port = "9099";
+        root.error = "";
+        root.editor-open = true;
+    }
+
+    background: #15223835;
+    TouchArea { }
+    forward-focus: focus-scope;
+    focus-scope := FocusScope {
+        key-pressed(event) => {
+            if event.text == Key.Escape {
+                if root.editor-open && root.profiles.length > 0 {
+                    root.editor-open = false;
+                    root.error = "";
+                } else {
+                    root.close();
+                }
+                return accept;
+            }
+            return reject;
+        }
+    }
+
+    dialog := SettingsDialog {
+        private property <length> scrollbar-gutter: 22px;
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+        width: min(660px, parent.width - 32px);
+        height: min(440px, parent.height - 32px);
+        min-width: 0px; max-width: parent.width - 32px;
+        min-height: 0px; max-height: parent.height - 32px;
+        title: CustomPatchStrings.dialog-title();
+        badge-count: root.profiles.length;
+        close-label: root.close-label;
+        action-text: !root.editor-open && root.editable ? "+ " + CustomPatchStrings.add-profile() : "";
+        action-enabled: root.editable;
+        action => { root.begin-add(); }
+        close => { root.close(); }
+
+        ScrollView {
+            x: 24px;
+            y: dialog.content-top;
+            width: parent.width - 48px;
+            height: parent.height - self.y - 20px;
+            viewport-width: self.visible-width;
+            viewport-height: content.preferred-height;
+
+            content := VerticalLayout {
+                width: parent.visible-width - dialog.scrollbar-gutter;
+                height: self.preferred-height;
+                spacing: 10px;
+
+                Rectangle {
+                    background: #eef4ff;
+                    border-radius: UiRadius.control;
+                    height: hint-layout.preferred-height;
+                    hint-layout := VerticalLayout {
+                        padding: 10px;
+                        Text {
+                            text: CustomPatchStrings.shared-identity-hint(root.shared-self-hosted-id);
+                            font-size: 11px;
+                            color: #285192;
+                            wrap: word-wrap;
+                        }
+                    }
+                }
+
+                // Official server row
+                FlatSurface {
+                    height: 48px;
+                    background: white;
+                    outline-color: !root.self-hosted-enabled ? WorkbenchStyle.accent : UiSurface.edge;
+                    border-radius: UiRadius.control;
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 8px;
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+                            Text {
+                                text: CustomPatchStrings.official-server();
+                                font-size: 12px;
+                                font-weight: 600;
+                                color: WorkbenchStyle.text;
+                                overflow: elide;
+                            }
+                        }
+                        if !root.self-hosted-enabled: Rectangle {
+                            width: official-active-label.preferred-width + 16px;
+                            height: 22px;
+                            y: (parent.height - self.height) / 2;
+                            border-radius: 11px;
+                            background: #e6f6ee;
+                            official-active-label := Text {
+                                text: CustomPatchStrings.active-badge();
+                                font-size: 11px;
+                                font-weight: 600;
+                                color: WorkbenchStyle.success;
+                                horizontal-alignment: center;
+                                vertical-alignment: center;
+                            }
+                        }
+                        if root.self-hosted-enabled: SettingsButton {
+                            y: (parent.height - self.height) / 2;
+                            width: max(68px, self.label-width);
+                            height: 28px;
+                            text-size: 11px;
+                            text: CustomPatchStrings.use-now();
+                            enabled: root.editable;
+                            clicked => {
+                                root.error = root.profile-action("select-official", "", "", "", "");
+                            }
+                        }
+                    }
+                }
+
+                if root.profiles.length == 0: Text {
+                    text: CustomPatchStrings.empty-profiles();
+                    font-size: 12px;
+                    color: WorkbenchStyle.muted;
+                    wrap: word-wrap;
+                }
+
+                for entry in root.profiles: FlatSurface {
+                    height: 66px;
+                    background: white;
+                    outline-color: (root.self-hosted-enabled && entry.active) ? WorkbenchStyle.accent : UiSurface.edge;
+                    border-radius: UiRadius.control;
+                    HorizontalLayout {
+                        padding-left: 12px;
+                        padding-right: 12px;
+                        spacing: 6px;
+                        VerticalLayout {
+                            alignment: center;
+                            horizontal-stretch: 1;
+                            min-width: 0px;
+                            spacing: 2px;
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Text {
+                                    text: entry.name;
+                                    font-size: 12px;
+                                    font-weight: 600;
+                                    color: WorkbenchStyle.text;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
+                                if entry.active: Rectangle {
+                                    width: badge-text.preferred-width + 14px;
+                                    height: 18px;
+                                    border-radius: 9px;
+                                    background: root.self-hosted-enabled ? #e6f6ee : #e8efff;
+                                    badge-text := Text {
+                                        text: root.self-hosted-enabled
+                                            ? CustomPatchStrings.active-badge()
+                                            : CustomPatchStrings.selected-badge();
+                                        font-size: 10px;
+                                        font-weight: 600;
+                                        color: root.self-hosted-enabled ? WorkbenchStyle.success : WorkbenchStyle.accent;
+                                        horizontal-alignment: center;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                            Text {
+                                text: entry.latency-status == "pending" ? CustomPatchStrings.latency-pending()
+                                    : entry.latency-status == "failed" ? CustomPatchStrings.latency-failed()
+                                    : entry.latency != "" ? CustomPatchStrings.latency-ms(entry.latency) : "";
+                                font-size: 10px;
+                                color: entry.latency-status == "failed" ? #b3261e : WorkbenchStyle.muted;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: entry.endpoint;
+                                font-size: 11px;
+                                color: WorkbenchStyle.muted;
+                                overflow: elide;
+                            }
+                            Text {
+                                text: entry.certificate-status == "ready" ? CustomPatchStrings.certificate-ready() : CustomPatchStrings.certificate-none();
+                                font-size: 10px;
+                                color: entry.certificate-status == "ready" ? WorkbenchStyle.success : WorkbenchStyle.muted;
+                                overflow: elide;
+                            }
+                        }
+                        if !(root.self-hosted-enabled && entry.active): SettingsButton {
+                            y: (parent.height - self.height) / 2;
+                            width: max(60px, self.label-width);
+                            height: 28px;
+                            text-size: 11px;
+                            primary: true;
+                            text: CustomPatchStrings.use-now();
+                            enabled: root.editable;
+                            clicked => {
+                                root.error = root.profile-action("select", entry.id, "", "", "");
+                            }
+                        }
+                        SettingsButton {
+                            y: (parent.height - self.height) / 2;
+                            width: max(54px, self.label-width);
+                            height: 28px;
+                            text-size: 11px;
+                            quiet: true;
+                            text: CustomPatchStrings.edit-label();
+                            enabled: root.editable;
+                            clicked => {
+                                root.editing-id = entry.id;
+                                root.draft-name = entry.name == entry.endpoint ? "" : entry.name;
+                                root.draft-host = entry.host;
+                                root.draft-port = entry.port;
+                                root.error = "";
+                                root.editor-open = true;
+                            }
+                        }
+                        SettingsButton {
+                            y: (parent.height - self.height) / 2;
+                            width: max(70px, self.label-width);
+                            height: 28px;
+                            text-size: 11px;
+                            quiet: true;
+                            text: CustomPatchStrings.certificate-label();
+                            enabled: root.editable;
+                            clicked => { root.browse-certificate(entry.id); }
+                        }
+                        if entry.certificate-status == "ready": SettingsButton {
+                            y: (parent.height - self.height) / 2;
+                            width: max(54px, self.label-width);
+                            height: 28px;
+                            text-size: 11px;
+                            quiet: true;
+                            destructive: true;
+                            text: CustomPatchStrings.certificate-remove();
+                            enabled: root.editable;
+                            clicked => { root.error = root.profile-action("clear-certificate", entry.id, "", "", ""); }
+                        }
+                        SettingsButton {
+                            y: (parent.height - self.height) / 2;
+                            width: max(54px, self.label-width);
+                            height: 28px;
+                            text-size: 11px;
+                            quiet: true;
+                            destructive: true;
+                            text: CustomPatchStrings.delete-label();
+                            enabled: root.editable;
+                            clicked => {
+                                root.error = root.profile-action("delete", entry.id, "", "", "");
+                                if root.editing-id == entry.id {
+                                    root.editing-id = "";
+                                    root.editor-open = root.profiles.length == 0;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if root.editor-open || root.profiles.length == 0: FlatSurface {
+                    height: editor-layout.preferred-height;
+                    background: white;
+                    outline-color: UiSurface.edge;
+                    border-radius: UiRadius.control;
+                    editor-layout := VerticalLayout {
+                        padding: 14px;
+                        spacing: 8px;
+                        Text {
+                            text: root.editing-id == ""
+                                ? CustomPatchStrings.add-profile()
+                                : CustomPatchStrings.edit-profile();
+                            font-size: 13px;
+                            font-weight: 600;
+                            color: WorkbenchStyle.text;
+                        }
+                        Text {
+                            text: CustomPatchStrings.profile-name-label();
+                            font-size: 12px;
+                            color: #34445a;
+                        }
+                        RoundedLineEdit {
+                            height: 30px;
+                            surrounding-background: white;
+                            normal-outline-color: UiSurface.edge;
+                            enabled: root.editable;
+                            placeholder-text: CustomPatchStrings.profile-name-placeholder();
+                            text <=> root.draft-name;
+                        }
+                        Text {
+                            text: root.server-host-label;
+                            font-size: 12px;
+                            color: #34445a;
+                        }
+                        RoundedLineEdit {
+                            height: 30px;
+                            surrounding-background: white;
+                            normal-outline-color: UiSurface.edge;
+                            enabled: root.editable;
+                            placeholder-text: "example.com / 192.168.1.10";
+                            text <=> root.draft-host;
+                        }
+                        Text {
+                            text: root.server-port-label;
+                            font-size: 12px;
+                            color: #34445a;
+                        }
+                        RoundedLineEdit {
+                            height: 30px;
+                            surrounding-background: white;
+                            normal-outline-color: UiSurface.edge;
+                            enabled: root.editable;
+                            input-type: InputType.number;
+                            text <=> root.draft-port;
+                        }
+                        if root.error != "": Text {
+                            text: root.error;
+                            font-size: 11px;
+                            color: #c53e3e;
+                            wrap: word-wrap;
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            alignment: end;
+                            if root.profiles.length > 0: SettingsButton {
+                                width: max(68px, self.label-width);
+                                height: 30px;
+                                text: root.cancel-label;
+                                clicked => {
+                                    root.editor-open = false;
+                                    root.editing-id = "";
+                                    root.error = "";
+                                }
+                            }
+                            SettingsButton {
+                                width: max(76px, self.label-width);
+                                height: 30px;
+                                text: CustomPatchStrings.save-only();
+                                enabled: root.editable;
+                                clicked => {
+                                    let err = root.profile-action("save", root.editing-id, root.draft-name, root.draft-host, root.draft-port);
+                                    root.error = err;
+                                    if err == "" {
+                                        root.editor-open = false;
+                                        root.editing-id = "";
+                                    }
+                                }
+                            }
+                            SettingsButton {
+                                width: max(96px, self.label-width);
+                                height: 30px;
+                                primary: true;
+                                text: CustomPatchStrings.save-and-switch();
+                                enabled: root.editable;
+                                clicked => {
+                                    let err = root.profile-action("save-and-use", root.editing-id, root.draft-name, root.draft-host, root.draft-port);
+                                    root.error = err;
+                                    if err == "" {
+                                        root.editor-open = false;
+                                        root.editing-id = "";
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !root.editor-open: SettingsButton {
+                    text: CustomPatchStrings.tx("刷新延迟", "重新整理延遲", "Refresh latency", "Обновить задержку");
+                    enabled: root.profiles.length > 0;
+                    clicked => { root.refresh-probes(); }
+                }
+                if !root.editor-open && root.error != "": Text {
+                    text: root.error;
+                    font-size: 11px;
+                    color: #c53e3e;
+                    wrap: word-wrap;
+                }
+            }
+        }
+    }
+}

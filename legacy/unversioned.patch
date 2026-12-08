@@ -1,0 +1,2231 @@
+diff --git a/apps/desktop/src/config_center/config_center.h b/apps/desktop/src/config_center/config_center.h
+index d52c1d3d..f0de3e24 100644
+--- a/apps/desktop/src/config_center/config_center.h
++++ b/apps/desktop/src/config_center/config_center.h
+@@ -173,6 +173,7 @@ class ConfigCenter {
+   bool IsPortableServicePromptSuppressed() const;
+   std::string GetLastPresentedRelease() const;
+   std::string GetFileTransferSavePath() const;
++  const std::string& GetConfigPath() const { return config_path_; }
+ 
+   int Load(LoadMode mode = LoadMode::RepairFile);
+   int Save();
+diff --git a/apps/desktop/src/config_center/self_hosted_profiles.cpp b/apps/desktop/src/config_center/self_hosted_profiles.cpp
+new file mode 100644
+index 00000000..c3365693
+--- /dev/null
++++ b/apps/desktop/src/config_center/self_hosted_profiles.cpp
+@@ -0,0 +1,342 @@
++#include "self_hosted_profiles.h"
++
++#include <algorithm>
++#include <atomic>
++#include <charconv>
++#include <chrono>
++#include <cctype>
++#include <fstream>
++#include <nlohmann/json.hpp>
++#include <sstream>
++#include <system_error>
++
++#include "common/filesystem_utf8.h"
++
++#ifndef CROSSDESK_SELF_HOSTED_PROFILES_NO_MINIRTC
++#include <minirtc.h>
++#endif
++
++namespace crossdesk {
++namespace {
++
++std::string TrimWhitespace(std::string_view input) {
++  size_t begin = 0;
++  size_t end = input.size();
++  while (begin < end &&
++         std::isspace(static_cast<unsigned char>(input[begin]))) {
++    ++begin;
++  }
++  while (end > begin &&
++         std::isspace(static_cast<unsigned char>(input[end - 1]))) {
++    --end;
++  }
++  return std::string(input.substr(begin, end - begin));
++}
++
++std::optional<int> ParsePortNumber(std::string_view input) {
++  const std::string trimmed = TrimWhitespace(input);
++  if (trimmed.empty()) return std::nullopt;
++  int value = 0;
++  const char* begin = trimmed.data();
++  const char* end = begin + trimmed.size();
++  const auto parsed = std::from_chars(begin, end, value);
++  if (parsed.ec != std::errc{} || parsed.ptr != end || value < 1 ||
++      value > 65535) {
++    return std::nullopt;
++  }
++  return value;
++}
++
++bool WriteTextAtomically(const std::filesystem::path& target,
++                         const std::string& content) {
++  if (target.empty()) return false;
++  std::error_code ec;
++  const auto parent = target.parent_path();
++  if (!parent.empty()) {
++    std::filesystem::create_directories(parent, ec);
++    if (ec) return false;
++  }
++  static std::atomic<unsigned long> seq{0};
++  const auto stamp =
++      std::chrono::steady_clock::now().time_since_epoch().count();
++  std::filesystem::path temp = target;
++  temp += ".tmp-" + std::to_string(stamp) + "-" + std::to_string(++seq);
++  {
++    std::ofstream out(temp, std::ios::binary | std::ios::trunc);
++    if (!out) return false;
++    out.write(content.data(), static_cast<std::streamsize>(content.size()));
++    out.flush();
++    if (!out.good()) {
++      out.close();
++      std::filesystem::remove(temp, ec);
++      return false;
++    }
++  }
++  std::filesystem::rename(temp, target, ec);
++  if (!ec) return true;
++#ifdef _WIN32
++  std::filesystem::remove(target, ec);
++  ec.clear();
++  std::filesystem::rename(temp, target, ec);
++  if (!ec) return true;
++#endif
++  std::filesystem::remove(temp, ec);
++  return false;
++}
++
++}  // namespace
++
++SelfHostedProfileStore::SelfHostedProfileStore(
++    std::filesystem::path storage_path, AddressParser parser)
++    : storage_path_(std::move(storage_path)),
++      parser_(parser ? std::move(parser) : DefaultAddressParser()) {}
++
++std::filesystem::path SelfHostedProfileStore::DefaultPathForConfig(
++    const std::string& config_ini_path) {
++  const auto config_file = PathFromUtf8(config_ini_path);
++  const auto parent = config_file.parent_path();
++  return parent.empty() ? std::filesystem::path("crossdesk_ext_settings.json")
++                        : (parent / "crossdesk_ext_settings.json");
++}
++
++SelfHostedProfileStore::AddressParser
++SelfHostedProfileStore::DefaultAddressParser() {
++#ifndef CROSSDESK_SELF_HOSTED_PROFILES_NO_MINIRTC
++  return [](const std::string& raw) -> std::optional<ParsedEndpoint> {
++    MiniRtcSignalServerAddress parsed{};
++    if (MiniRtcParseSignalServerAddress(raw.data(), raw.size(), &parsed) != 0) {
++      return std::nullopt;
++    }
++    return ParsedEndpoint{std::string(parsed.host) + parsed.target,
++                          parsed.port};
++  };
++#else
++  return [](const std::string& raw) -> std::optional<ParsedEndpoint> {
++    const std::string trimmed = TrimWhitespace(raw);
++    if (trimmed.empty() ||
++        trimmed.find_first_of(" \t\r\n") != std::string::npos) {
++      return std::nullopt;
++    }
++    return ParsedEndpoint{trimmed, 0};
++  };
++#endif
++}
++
++void SelfHostedProfileStore::SetStoragePath(
++    std::filesystem::path storage_path) {
++  storage_path_ = std::move(storage_path);
++}
++
++bool SelfHostedProfileStore::Load() {
++  profiles_.clear();
++  active_profile_id_.clear();
++  mute_transfer_notifications_ = false;
++
++  if (storage_path_.empty()) return false;
++  std::error_code ec;
++  if (!std::filesystem::exists(storage_path_, ec) || ec) return false;
++
++  std::ifstream in(storage_path_, std::ios::binary);
++  if (!in) return false;
++  std::ostringstream buffer;
++  buffer << in.rdbuf();
++  const auto doc = nlohmann::json::parse(buffer.str(), nullptr, false);
++  if (!doc.is_object()) return false;
++
++  mute_transfer_notifications_ =
++      doc.value("mute_transfer_notifications", false);
++  if (doc.contains("active_profile_id") &&
++      doc["active_profile_id"].is_string()) {
++    active_profile_id_ = doc["active_profile_id"].get<std::string>();
++  }
++
++  if (doc.contains("profiles") && doc["profiles"].is_array()) {
++    for (const auto& item : doc["profiles"]) {
++      if (!item.is_object()) continue;
++      const std::string id = item.value("id", std::string{});
++      const std::string name = TrimWhitespace(item.value("name", std::string{}));
++      const std::string host = TrimWhitespace(item.value("host", std::string{}));
++      const int port = item.value("port", 0);
++      if (id.empty() || host.empty() || port < 1 || port > 65535) continue;
++      const bool duplicate_id = std::any_of(
++          profiles_.begin(), profiles_.end(),
++          [&](const auto& existing) { return existing.id == id; });
++      if (duplicate_id) continue;
++      profiles_.push_back(SelfHostedProfile{id, name, host, port});
++    }
++  }
++
++  if (!active_profile_id_.empty() && !FindProfile(active_profile_id_)) {
++    active_profile_id_ = profiles_.empty() ? std::string{} : profiles_.front().id;
++  } else if (active_profile_id_.empty() && !profiles_.empty()) {
++    active_profile_id_ = profiles_.front().id;
++  }
++  return true;
++}
++
++bool SelfHostedProfileStore::Save() const {
++  if (storage_path_.empty()) return false;
++  nlohmann::json list = nlohmann::json::array();
++  for (const auto& profile : profiles_) {
++    list.push_back({{"id", profile.id},
++                    {"name", profile.name},
++                    {"host", profile.host},
++                    {"port", profile.port}});
++  }
++  const nlohmann::json doc = {
++      {"version", 1},
++      {"active_profile_id", active_profile_id_},
++      {"mute_transfer_notifications", mute_transfer_notifications_},
++      {"profiles", std::move(list)},
++  };
++  return WriteTextAtomically(storage_path_, doc.dump(2) + "\n");
++}
++
++void SelfHostedProfileStore::SyncWithConfiguredEndpoint(
++    const std::string& configured_host, int configured_port,
++    bool self_hosted_enabled) {
++  const std::string host = TrimWhitespace(configured_host);
++  if (host.empty() || configured_port < 1 || configured_port > 65535) {
++    if (active_profile_id_.empty() && !profiles_.empty()) {
++      active_profile_id_ = profiles_.front().id;
++    }
++    return;
++  }
++
++  const auto found = std::find_if(
++      profiles_.begin(), profiles_.end(), [&](const SelfHostedProfile& item) {
++        return item.host == host && item.port == configured_port;
++      });
++  if (found != profiles_.end()) {
++    if (self_hosted_enabled || active_profile_id_.empty()) {
++      if (active_profile_id_ != found->id) {
++        active_profile_id_ = found->id;
++        Save();
++      }
++    }
++    return;
++  }
++
++  SelfHostedProfile imported;
++  imported.id = NextProfileId();
++  imported.host = host;
++  imported.port = configured_port;
++  profiles_.push_back(imported);
++  if (self_hosted_enabled || active_profile_id_.empty()) {
++    active_profile_id_ = imported.id;
++  }
++  Save();
++}
++
++SelfHostedProfileStore::ValidationResult SelfHostedProfileStore::UpsertProfile(
++    const std::string& id, const std::string& raw_name,
++    const std::string& raw_host, const std::string& raw_port,
++    std::string* out_id) {
++  const auto parsed = parser_ ? parser_(raw_host) : std::nullopt;
++  if (!parsed || parsed->normalized_host.empty()) {
++    return ValidationResult::InvalidAddress;
++  }
++  const std::optional<int> port =
++      parsed->embedded_port > 0 ? std::optional<int>(parsed->embedded_port)
++                                : ParsePortNumber(raw_port);
++  if (!port || *port < 1 || *port > 65535) {
++    return ValidationResult::InvalidPort;
++  }
++
++  const std::string trimmed_name = TrimWhitespace(raw_name);
++  const auto previous_profiles = profiles_;
++  const auto previous_active = active_profile_id_;
++
++  std::string target_id = id;
++  auto existing = std::find_if(
++      profiles_.begin(), profiles_.end(),
++      [&](const SelfHostedProfile& item) { return !id.empty() && item.id == id; });
++  if (existing != profiles_.end()) {
++    existing->name = trimmed_name;
++    existing->host = parsed->normalized_host;
++    existing->port = *port;
++  } else {
++    target_id = NextProfileId();
++    profiles_.push_back(
++        SelfHostedProfile{target_id, trimmed_name, parsed->normalized_host, *port});
++    if (active_profile_id_.empty()) {
++      active_profile_id_ = target_id;
++    }
++  }
++
++  if (!Save()) {
++    profiles_ = previous_profiles;
++    active_profile_id_ = previous_active;
++    return ValidationResult::SaveFailed;
++  }
++
++  if (out_id) *out_id = target_id;
++  return ValidationResult::Ok;
++}
++
++bool SelfHostedProfileStore::DeleteProfile(const std::string& id) {
++  const auto it = std::find_if(
++      profiles_.begin(), profiles_.end(),
++      [&](const SelfHostedProfile& item) { return item.id == id; });
++  if (it == profiles_.end()) return false;
++
++  const auto previous_profiles = profiles_;
++  const auto previous_active = active_profile_id_;
++  profiles_.erase(it);
++  if (active_profile_id_ == id) {
++    active_profile_id_ = profiles_.empty() ? std::string{} : profiles_.front().id;
++  }
++  if (!Save()) {
++    profiles_ = previous_profiles;
++    active_profile_id_ = previous_active;
++    return false;
++  }
++  return true;
++}
++
++bool SelfHostedProfileStore::SetActiveProfileId(const std::string& id) {
++  if (!FindProfile(id)) return false;
++  if (active_profile_id_ == id) return true;
++  const auto previous_active = active_profile_id_;
++  active_profile_id_ = id;
++  if (!Save()) {
++    active_profile_id_ = previous_active;
++    return false;
++  }
++  return true;
++}
++
++const SelfHostedProfile* SelfHostedProfileStore::ActiveProfile() const {
++  if (!active_profile_id_.empty()) {
++    if (const auto* found = FindProfile(active_profile_id_)) return found;
++  }
++  return profiles_.empty() ? nullptr : &profiles_.front();
++}
++
++const SelfHostedProfile* SelfHostedProfileStore::FindProfile(
++    const std::string& id) const {
++  const auto it = std::find_if(
++      profiles_.begin(), profiles_.end(),
++      [&](const SelfHostedProfile& item) { return item.id == id; });
++  return it == profiles_.end() ? nullptr : &(*it);
++}
++
++bool SelfHostedProfileStore::SetMuteTransferNotifications(bool muted) {
++  if (mute_transfer_notifications_ == muted) return true;
++  const bool previous = mute_transfer_notifications_;
++  mute_transfer_notifications_ = muted;
++  if (!Save()) {
++    mute_transfer_notifications_ = previous;
++    return false;
++  }
++  return true;
++}
++
++std::string SelfHostedProfileStore::NextProfileId() const {
++  for (size_t index = 1;; ++index) {
++    const std::string candidate = "sh-" + std::to_string(index);
++    if (!FindProfile(candidate)) return candidate;
++  }
++}
++
++}  // namespace crossdesk
+diff --git a/apps/desktop/src/config_center/self_hosted_profiles.h b/apps/desktop/src/config_center/self_hosted_profiles.h
+new file mode 100644
+index 00000000..010955ba
+--- /dev/null
++++ b/apps/desktop/src/config_center/self_hosted_profiles.h
+@@ -0,0 +1,104 @@
++#ifndef CROSSDESK_CONFIG_CENTER_SELF_HOSTED_PROFILES_H_
++#define CROSSDESK_CONFIG_CENTER_SELF_HOSTED_PROFILES_H_
++
++#include <filesystem>
++#include <functional>
++#include <optional>
++#include <string>
++#include <vector>
++
++namespace crossdesk {
++
++struct SelfHostedProfile {
++  std::string id;
++  std::string name;
++  std::string host;
++  int port = 0;
++
++  std::string EndpointText() const {
++    return port > 0 ? (host + ":" + std::to_string(port)) : host;
++  }
++
++  std::string DisplayName() const {
++    return name.empty() ? EndpointText() : name;
++  }
++
++  bool operator==(const SelfHostedProfile& other) const {
++    return id == other.id && name == other.name && host == other.host &&
++           port == other.port;
++  }
++};
++
++// Stores multiple self-hosted signaling profiles and patch UI preferences in a
++// companion JSON file next to config.ini. Keeping this state out of config.ini
++// and ConfigCenter::IniStorage avoids merge conflicts on upstream updates while
++// keeping active endpoint fields synchronized with ConfigCenter.
++class SelfHostedProfileStore {
++ public:
++  struct ParsedEndpoint {
++    std::string normalized_host;
++    int embedded_port = 0;
++  };
++
++  using AddressParser =
++      std::function<std::optional<ParsedEndpoint>(const std::string&)>;
++
++  enum class ValidationResult {
++    Ok = 0,
++    InvalidAddress,
++    InvalidPort,
++    SaveFailed,
++  };
++
++  explicit SelfHostedProfileStore(std::filesystem::path storage_path = {},
++                                  AddressParser parser = {});
++
++  static std::filesystem::path DefaultPathForConfig(
++      const std::string& config_ini_path);
++  static AddressParser DefaultAddressParser();
++
++  void SetStoragePath(std::filesystem::path storage_path);
++  const std::filesystem::path& StoragePath() const { return storage_path_; }
++
++  bool Load();
++  bool Save() const;
++
++  // Imports or aligns with the single active self-hosted endpoint in
++  // ConfigCenter so existing installations seamlessly gain multi-profile
++  // support without losing their current server.
++  void SyncWithConfiguredEndpoint(const std::string& configured_host,
++                                  int configured_port,
++                                  bool self_hosted_enabled);
++
++  ValidationResult UpsertProfile(const std::string& id,
++                                 const std::string& raw_name,
++                                 const std::string& raw_host,
++                                 const std::string& raw_port,
++                                 std::string* out_id = nullptr);
++
++  bool DeleteProfile(const std::string& id);
++  bool SetActiveProfileId(const std::string& id);
++
++  const std::vector<SelfHostedProfile>& Profiles() const { return profiles_; }
++  const std::string& ActiveProfileId() const { return active_profile_id_; }
++  const SelfHostedProfile* ActiveProfile() const;
++  const SelfHostedProfile* FindProfile(const std::string& id) const;
++
++  bool MuteTransferNotifications() const {
++    return mute_transfer_notifications_;
++  }
++  bool SetMuteTransferNotifications(bool muted);
++
++ private:
++  std::string NextProfileId() const;
++
++  std::filesystem::path storage_path_;
++  AddressParser parser_;
++  std::vector<SelfHostedProfile> profiles_;
++  std::string active_profile_id_;
++  bool mute_transfer_notifications_ = false;
++};
++
++}  // namespace crossdesk
++
++#endif  // CROSSDESK_CONFIG_CENTER_SELF_HOSTED_PROFILES_H_
+diff --git a/apps/desktop/src/gui/application/gui_application.cpp b/apps/desktop/src/gui/application/gui_application.cpp
+index cfcb5862..d159cd4b 100644
+--- a/apps/desktop/src/gui/application/gui_application.cpp
++++ b/apps/desktop/src/gui/application/gui_application.cpp
+@@ -1728,6 +1728,7 @@ int GuiApplication::Run(bool login_launch) {
+ void GuiApplication::InitializeLogger() { InitLogger(exec_log_path_); }
+ 
+ bool GuiApplication::InitializeSettings() {
++  patch_bridge_.Initialize(*config_center_);
+   settings_.Load();
+   if (!settings_.UpgradeHistory()) return false;
+   settings_.SelectHistoryServer();
+@@ -2204,6 +2205,8 @@ void GuiApplication::ResetSettingsUi(bool gallery_window) {
+   main->set_server_host(signal_server_ip_self_);
+   main->set_server_port(signal_server_port_self_);
+   main->set_self_host_settings_error("");
++  main->set_show_file_transfer_notification(!patch_bridge_.MuteTransferNotifications());
++  SyncCustomPatchUi();
+   main->set_gallery_resolution_index(ui_->gallery.stream_settings.resolution);
+   main->set_gallery_frame_rate_index(ui_->gallery.stream_settings.FrameRateIndex());
+   main->set_gallery_resolution_draft(ui_->gallery.stream_settings.resolution);
+@@ -2682,6 +2685,40 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
+                                    ? UiText(std::to_string(signal_port))
+                                    : slint::SharedString{});
+   });
++  main->on_self_hosted_profile_action(
++      [this](slint::SharedString op, slint::SharedString id,
++             slint::SharedString name, slint::SharedString host,
++             slint::SharedString port) {
++        const auto previous_route = GetSignalingRoute(*config_center_);
++        return patch_bridge_.HandleProfileAction(
++            *config_center_, localization_language_index_,
++            std::string(op), std::string(id), std::string(name),
++            std::string(host), std::string(port),
++            {
++                [this] {
++                  if (!IdConnectionsAllowed()) return true;
++                  std::lock_guard lock(password_change_mutex_);
++                  return HasActiveSession() || password_change_pending_ ||
++                         credential_recovery_in_progress_;
++                },
++                [this, previous_route] {
++                  if (config_center_->IsSelfHosted()) {
++                    settings_.LoadCachedSelfHostedIdentity();
++                  } else {
++                    settings_.ActivateCachedPublicIdentity();
++                  }
++                  if (!PublishSharedIdentity(true)) return false;
++                  const bool route_changed =
++                      previous_route != GetSignalingRoute(*config_center_);
++                  SyncCustomPatchUi(true);
++                  ApplySettingsFromConfig(route_changed);
++                  SyncCustomPatchUi(true);
++                  SyncMainWindow();
++                  return true;
++                },
++                [this] { SyncCustomPatchUi(true); },
++            });
++      });
+   main->on_cancel_update([this] {
+ #if CROSSDESK_HAS_UPDATER
+     if (updater_ && updater_->busy()) updater_->Cancel();
+@@ -4407,6 +4444,7 @@ void GuiApplication::SyncMainWindow() {
+   ui_->main->set_local_id(UiText(FormatPeerId(client_id_)));
+   ui_->main->set_local_password(password_saved_);
+   ui_->main->set_password_visible(show_password_);
++  SyncCustomPatchUi();
+   {
+     std::lock_guard<std::mutex> lock(password_change_mutex_);
+     ui_->main->set_password_change_pending(password_change_pending_);
+@@ -6204,6 +6242,12 @@ void GuiApplication::SyncClipboardNotification() {
+   const bool failed = progress.status == Status::Failed;
+   using OfferError = Clipboard::FileOfferError;
+   const bool unavailable = snapshot->offer_error != OfferError::NoError;
++  if (patch_bridge_.MuteTransferNotifications() && !unavailable &&
++      !snapshot->text_error.has_value()) {
++    clipboard_.DismissNotification(snapshot->id);
++    hide();
++    return;
++  }
+   const auto now = std::chrono::steady_clock::now();
+   if (!active && now - snapshot->updated > (failed ? 6s : 3s)) {
+     clipboard_.DismissNotification(snapshot->id); hide(); return;
+@@ -6223,9 +6267,14 @@ void GuiApplication::SyncClipboardNotification() {
+       if (current->transfer.status == Status::Receiving) clipboard_.CancelFileReceive(id);
+       else clipboard_.DismissNotification(id);
+     };
++    const auto dismiss = [this, id = snapshot->id] {
++      clipboard_.DismissNotification(id);
++      if (ui_->clipboard_notification) (*ui_->clipboard_notification)->hide();
++    };
+     component->on_action_requested(action);
+-    component->window().on_close_requested([action] {
+-      action(); return slint::CloseRequestResponse::KeepWindowShown;
++    component->on_dismissed(dismiss);
++    component->window().on_close_requested([dismiss] {
++      dismiss(); return slint::CloseRequestResponse::KeepWindowShown;
+     });
+     if (CanUseGlobalPointerPosition()) {
+       float x = 0, y = 0;
+@@ -6278,6 +6327,7 @@ void GuiApplication::SyncClipboardNotification() {
+   component->set_active(active); component->set_completed(completed); component->set_failed(failed);
+   component->set_action_label(active ? UiText(localization::cancel[localization_language_index_])
+                                      : text("关闭"));
++  patch_bridge_.ApplyClipboardNotificationStrings(component, localization_language_index_);
+   SDL_Rect bounds{};
+   if (!SDL_GetDisplayUsableBounds(ui_->clipboard_notification_display, &bounds)) {
+     ui_->clipboard_notification_display = SDL_GetPrimaryDisplay();
+@@ -6358,6 +6408,22 @@ void GuiApplication::SyncFileTransferNotifications() {
+     return !live.count(item.first) && (notification.info.batch ||
+         notification.presentation.dismissed || notification.presentation.result_seen);
+   });
++  bool has_unfinished_wave = false;
++  for (const auto& [id, notification] : ui_->transfer_notifications) {
++    const auto st = notification.info.status;
++    if (live.count(id) && st != Status::Completed && st != Status::Failed &&
++        st != Status::Cancelled) {
++      has_unfinished_wave = true;
++      break;
++    }
++  }
++  if (patch_bridge_.wave_dismissal().UpdateAndShouldSuppress(
++          has_unfinished_wave, now,
++          patch_bridge_.MuteTransferNotifications())) {
++    for (auto& [_, notification] : ui_->transfer_notifications) {
++      notification.presentation.dismissed = true;
++    }
++  }
+   for (auto& [id, notification] : ui_->transfer_notifications) {
+     auto& info = notification.info;
+     if (!live.count(id) && info.status != Status::Completed &&
+@@ -6428,11 +6494,17 @@ void GuiApplication::SyncFileTransferNotifications() {
+     auto& window = *ui_->transfer_window;
+     RegisterFontAwesome(window->window());
+     const auto dismiss = [this] {
+-      for (const auto id : ui_->visible_transfer_ids)
+-        ui_->transfer_notifications.at(id).presentation.dismissed = true;
+-      (*ui_->transfer_window)->hide();
++      for (auto& [_, notification] : ui_->transfer_notifications)
++        notification.presentation.dismissed = true;
++      patch_bridge_.wave_dismissal().DismissWave(
++          std::chrono::steady_clock::now());
++      if (ui_->transfer_window) (*ui_->transfer_window)->hide();
+     };
+     window->on_dismissed(dismiss);
++    window->on_mute_requested([this, dismiss] {
++      patch_bridge_.SetMuteTransferNotifications(true, ui_->main, ui_->wall);
++      dismiss();
++    });
+     window->on_open_requested([this] {
+       const auto peer = ui_->transfer_details_peer;
+       if (!peer.empty()) OpenFileManager(peer, true);
+@@ -6476,6 +6548,7 @@ void GuiApplication::SyncFileTransferNotifications() {
+   component->set_can_cancel(ids.size() == 1 && !first.batch && !first.receiving &&
+       (first.status == Status::Queued || first.status == Status::Sending));
+   component->set_cancel_text(UiText(localization::cancel[localization_language_index_]));
++  patch_bridge_.ApplyFileTransferNotificationStrings(component, localization_language_index_);
+   auto& window = component->window();
+   const auto size = window.size();
+   const float scale = std::max(window.scale_factor(), 0.01f);
+@@ -6524,6 +6597,12 @@ void GuiApplication::SyncFileTransferNotifications() {
+ 
+ }
+ 
++void GuiApplication::SyncCustomPatchUi(bool sync_settings_draft) {
++  if (!ui_) return;
++  patch_bridge_.SyncWindowModels(ui_->main, ui_->wall, *config_center_,
++                                 self_hosted_id_, sync_settings_draft);
++}
++
+ bool GuiApplication::ValidateSelfHostedSettingsFromUi(bool gallery_window) {
+   auto& main = ui_->Window(gallery_window);
+   const auto input = std::string(main->get_server_host());
+@@ -6970,6 +7049,11 @@ bool GuiApplication::PersistSettingsFromUi(bool gallery_window) {
+   std::strncpy(file_transfer_save_path_buf_, path.c_str(),
+                sizeof(file_transfer_save_path_buf_) - 1);
+   config_center_->SetFileTransferSavePath(path);
++  patch_bridge_.SetMuteTransferNotifications(
++      !main->get_show_file_transfer_notification(), ui_->main, ui_->wall);
++  patch_bridge_.store().SyncWithConfiguredEndpoint(
++      config_center_->GetSignalServerHost(),
++      config_center_->GetSignalServerPort(), config_center_->IsSelfHosted());
+ 
+   if (wall_changed) {
+     ui_->gallery.stream_settings = *wall_settings;
+@@ -7012,6 +7096,11 @@ void GuiApplication::LoadHistoryWorkspace() {
+ }
+ 
+ void GuiApplication::ApplySettingsFromConfig(bool reconnect) {
++  if (config_center_->IsSelfHosted()) {
++    settings_.LoadCachedSelfHostedIdentity();
++  } else {
++    settings_.ActivateCachedPublicIdentity();
++  }
+   const bool changed_history = settings_.SelectHistoryServer();
+   settings_.ApplyPreviewPreference();
+   if (changed_history) {
+diff --git a/apps/desktop/src/gui/application/gui_application.h b/apps/desktop/src/gui/application/gui_application.h
+index 902aca1d..2e38d526 100644
+--- a/apps/desktop/src/gui/application/gui_application.h
++++ b/apps/desktop/src/gui/application/gui_application.h
+@@ -18,6 +18,7 @@
+ #include <remote_action.h>
+ 
+ #include "application/signal_connection_indicator.h"
++#include "features/settings/custom_patch_bridge.h"
+ #include "rendering/video_geometry.h"
+ #include "runtime/cursor_state_provider.h"
+ #include "runtime/cursor_image.h"
+@@ -152,6 +153,7 @@ private:
+ #endif
+   void UpdateLocalization();
+   void ResetSettingsUi(bool gallery_window = false);
++  void SyncCustomPatchUi(bool sync_settings_draft = false);
+   bool SaveClipboardSyncSetting(bool enabled);
+   void SyncMacosModifierSwapSetting();
+   bool ValidateSelfHostedSettingsFromUi(bool gallery_window = false);
+@@ -218,6 +220,7 @@ private:
+   std::atomic<bool> video_present_queued_{false};
+   std::atomic<bool> video_present_enabled_{false};
+   SignalConnectionIndicator signal_connection_indicator_;
++  CustomPatchBridge patch_bridge_;
+ #if (defined(__linux__) && !defined(__OHOS__)) && !defined(__APPLE__)
+   bool use_xwayland_gui_ = false;
+   bool use_x11_custom_titlebar_ = false;
+diff --git a/apps/desktop/src/gui/features/file_transfer/transfer_wave_dismissal.h b/apps/desktop/src/gui/features/file_transfer/transfer_wave_dismissal.h
+new file mode 100644
+index 00000000..8429031f
+--- /dev/null
++++ b/apps/desktop/src/gui/features/file_transfer/transfer_wave_dismissal.h
+@@ -0,0 +1,66 @@
++#ifndef CROSSDESK_GUI_FILE_TRANSFER_WAVE_DISMISSAL_H_
++#define CROSSDESK_GUI_FILE_TRANSFER_WAVE_DISMISSAL_H_
++
++#include <chrono>
++#include <cstdint>
++
++namespace crossdesk::transfer_notification {
++
++// Coordinates one-click dismissal across an entire active/queued burst of file
++// transfers so closing the prompt once does not re-pop on the next queued file,
++// while still allowing future independent transfers to show notifications.
++class WaveDismissal {
++ public:
++  using TimePoint = std::chrono::steady_clock::time_point;
++  static constexpr auto kBurstGrace = std::chrono::seconds(2);
++
++  void DismissWave(TimePoint now) {
++    wave_suppressed_ = true;
++    grace_until_ = now + kBurstGrace;
++  }
++
++  void Reset() {
++    wave_suppressed_ = false;
++    was_active_ = false;
++    grace_until_ = {};
++  }
++
++  // Call once per sync tick with whether any transfer or batch task is still
++  // active/queued. Returns true when notifications in this wave should be
++  // auto-dismissed.
++  bool UpdateAndShouldSuppress(bool has_unfinished_transfers,
++                               TimePoint now,
++                               bool permanently_muted) {
++    if (permanently_muted) return true;
++    if (!wave_suppressed_) {
++      was_active_ = has_unfinished_transfers;
++      return false;
++    }
++    if (has_unfinished_transfers) {
++      was_active_ = true;
++      grace_until_ = now + kBurstGrace;
++      return true;
++    }
++    if (was_active_) {
++      was_active_ = false;
++      grace_until_ = now + kBurstGrace;
++      return true;
++    }
++    if (now < grace_until_) {
++      return true;
++    }
++    wave_suppressed_ = false;
++    return false;
++  }
++
++  bool wave_suppressed() const { return wave_suppressed_; }
++
++ private:
++  bool wave_suppressed_ = false;
++  bool was_active_ = false;
++  TimePoint grace_until_{};
++};
++
++}  // namespace crossdesk::transfer_notification
++
++#endif  // CROSSDESK_GUI_FILE_TRANSFER_WAVE_DISMISSAL_H_
+diff --git a/apps/desktop/src/gui/features/settings/custom_patch_bridge.cpp b/apps/desktop/src/gui/features/settings/custom_patch_bridge.cpp
+new file mode 100644
+index 00000000..d7eb2a88
+--- /dev/null
++++ b/apps/desktop/src/gui/features/settings/custom_patch_bridge.cpp
+@@ -0,0 +1,275 @@
++#include "features/settings/custom_patch_bridge.h"
++
++#include <cstring>
++#include <vector>
++
++#include "localization.h"
++#include "ui/model_update.h"
++
++namespace crossdesk {
++namespace {
++
++slint::SharedString ToShared(std::string_view text) {
++  return slint::SharedString(text);
++}
++
++const char* SelectLocalized(int language_index, const char* zh_hans,
++                            const char* zh_hant, const char* en,
++                            const char* ru) {
++  const int lang = localization::detail::ClampLanguageIndex(language_index);
++  if (lang == 0) return zh_hans;
++  if (lang == 3) return zh_hant;
++  if (lang == 2) return ru;
++  return en;
++}
++
++}  // namespace
++
++CustomPatchBridge::CustomPatchBridge()
++    : model_(
++          std::make_shared<slint::VectorModel<ui::SelfHostedProfileEntry>>()) {}
++
++void CustomPatchBridge::Initialize(ConfigCenter& config) {
++  store_.SetStoragePath(
++      SelfHostedProfileStore::DefaultPathForConfig(config.GetConfigPath()));
++  store_.Load();
++  store_.SyncWithConfiguredEndpoint(config.GetSignalServerHost(),
++                                    config.GetSignalServerPort(),
++                                    config.IsSelfHosted());
++  if (const auto* active = store_.ActiveProfile()) {
++    if (config.GetSignalServerHost().empty() ||
++        config.GetSignalServerPort() <= 0) {
++      config.SetServerEndpoint(active->host, active->port);
++    }
++  }
++  last_signature_.clear();
++}
++
++std::string CustomPatchBridge::FormatSharedSelfHostedId(
++    const char* raw_identity) {
++  if (!raw_identity || raw_identity[0] == '\0') return {};
++  const char* at = std::strchr(raw_identity, '@');
++  const std::string digits =
++      at ? std::string(raw_identity, static_cast<size_t>(at - raw_identity))
++         : std::string(raw_identity);
++  if (digits.size() == 9) {
++    return digits.substr(0, 3) + " " + digits.substr(3, 3) + " " +
++           digits.substr(6, 3);
++  }
++  return digits;
++}
++
++void CustomPatchBridge::SyncWindowModels(
++    const slint::ComponentHandle<ui::MainWindow>& main_window,
++    const slint::ComponentHandle<ui::MainWindow>& wall_window,
++    const ConfigCenter& config, const char* raw_self_hosted_identity,
++    bool sync_settings_draft) {
++  const auto* active = store_.ActiveProfile();
++  const std::string active_id = active ? active->id : std::string{};
++  const std::string active_name = active ? active->DisplayName() : std::string{};
++  const std::string formatted_id =
++      FormatSharedSelfHostedId(raw_self_hosted_identity);
++  const bool show_notifications = !store_.MuteTransferNotifications();
++  const bool self_hosted = config.IsSelfHosted();
++
++  std::string signature = active_id + "|" + formatted_id + "|" +
++                          (self_hosted ? "1" : "0") + "|" +
++                          (show_notifications ? "1" : "0");
++  for (const auto& item : store_.Profiles()) {
++    signature += "\n" + item.id + "\t" + item.name + "\t" + item.host + ":" +
++                 std::to_string(item.port);
++  }
++
++  if (!sync_settings_draft && signature == last_signature_) {
++    return;
++  }
++  last_signature_ = std::move(signature);
++
++  std::vector<ui::SelfHostedProfileEntry> rows;
++  rows.reserve(store_.Profiles().size());
++  for (const auto& item : store_.Profiles()) {
++    ui::SelfHostedProfileEntry entry{};
++    entry.id = ToShared(item.id);
++    entry.name = ToShared(item.DisplayName());
++    entry.host = ToShared(item.host);
++    entry.port = ToShared(std::to_string(item.port));
++    entry.endpoint = ToShared(item.EndpointText());
++    entry.active = (item.id == active_id);
++    rows.push_back(std::move(entry));
++  }
++  ui::UpdateModelRows(*model_, std::move(rows));
++
++  const auto shared_id = ToShared(formatted_id);
++  const auto active_label = ToShared(active_name);
++  const std::string endpoint_host =
++      active ? active->host : config.GetSignalServerHost();
++  const int endpoint_port =
++      active ? active->port : config.GetSignalServerPort();
++  const auto host_text = ToShared(endpoint_host);
++  const auto port_text = endpoint_port > 0
++                             ? ToShared(std::to_string(endpoint_port))
++                             : slint::SharedString{};
++
++  for (const auto* window_ptr : {&main_window, &wall_window}) {
++    if (!window_ptr) continue;
++    const auto& window = *window_ptr;
++    window->set_self_hosted_profiles(model_);
++    window->set_active_self_hosted_name(active_label);
++    window->set_shared_self_hosted_id(shared_id);
++    if (sync_settings_draft || !window->get_settings_open()) {
++      window->set_show_file_transfer_notification(show_notifications);
++      window->set_self_hosted_enabled(self_hosted);
++      window->set_server_host(host_text);
++      window->set_server_port(port_text);
++    }
++  }
++}
++
++slint::SharedString CustomPatchBridge::HandleProfileAction(
++    ConfigCenter& config, int language_index, const std::string& op,
++    const std::string& id, const std::string& name, const std::string& host,
++    const std::string& port, const ProfileActionHooks& hooks) {
++  const int lang =
++      localization::detail::ClampLanguageIndex(language_index);
++  const auto busy = [&]() {
++    return hooks.is_switching_busy && hooks.is_switching_busy();
++  };
++  const auto commit = [&]() -> slint::SharedString {
++    last_signature_.clear();
++    if (hooks.publish_and_apply && !hooks.publish_and_apply()) {
++      return ToShared(localization::self_hosted_save_failed[lang]);
++    }
++    if (hooks.sync_ui_draft) hooks.sync_ui_draft();
++    return {};
++  };
++
++  if (op == "select-official") {
++    if (busy()) return ToShared(localization::console_settings_busy[lang]);
++    if (config.SetSelfHosted(false) != 0) {
++      return ToShared(localization::self_hosted_save_failed[lang]);
++    }
++    return commit();
++  }
++
++  if (op == "select") {
++    if (busy()) return ToShared(localization::console_settings_busy[lang]);
++    const auto* target = store_.FindProfile(id);
++    if (!target || !store_.SetActiveProfileId(id)) {
++      return ToShared(localization::self_hosted_save_failed[lang]);
++    }
++    if (config.SetServerEndpoint(target->host, target->port) != 0 ||
++        config.SetSelfHosted(true) != 0) {
++      return ToShared(localization::self_hosted_save_failed[lang]);
++    }
++    return commit();
++  }
++
++  if (op == "save" || op == "save-and-use") {
++    if (op == "save-and-use" && busy()) {
++      return ToShared(localization::console_settings_busy[lang]);
++    }
++    std::string saved_id;
++    const auto validation =
++        store_.UpsertProfile(id, name, host, port, &saved_id);
++    if (validation == SelfHostedProfileStore::ValidationResult::InvalidAddress) {
++      return ToShared(localization::self_hosted_address_invalid[lang]);
++    }
++    if (validation == SelfHostedProfileStore::ValidationResult::InvalidPort) {
++      return ToShared(localization::self_hosted_port_invalid[lang]);
++    }
++    if (validation != SelfHostedProfileStore::ValidationResult::Ok) {
++      return ToShared(localization::self_hosted_save_failed[lang]);
++    }
++
++    const auto* saved = store_.FindProfile(saved_id);
++    if (!saved) return ToShared(localization::self_hosted_save_failed[lang]);
++
++    if (op == "save-and-use") {
++      store_.SetActiveProfileId(saved_id);
++      if (config.SetServerEndpoint(saved->host, saved->port) != 0 ||
++          config.SetSelfHosted(true) != 0) {
++        return ToShared(localization::self_hosted_save_failed[lang]);
++      }
++      return commit();
++    }
++
++    const bool affects_active =
++        (store_.ActiveProfileId() == saved_id) ||
++        config.GetSignalServerHost().empty();
++    if (affects_active) {
++      if (config.IsSelfHosted() && busy() &&
++          (saved->host != config.GetSignalServerHost() ||
++           saved->port != config.GetSignalServerPort())) {
++        return ToShared(localization::console_settings_busy[lang]);
++      }
++      if (config.SetServerEndpoint(saved->host, saved->port) != 0) {
++        return ToShared(localization::self_hosted_save_failed[lang]);
++      }
++      if (config.IsSelfHosted()) {
++        return commit();
++      }
++    }
++    last_signature_.clear();
++    if (hooks.sync_ui_draft) hooks.sync_ui_draft();
++    return {};
++  }
++
++  if (op == "delete") {
++    const bool deleting_active =
++        config.IsSelfHosted() && (store_.ActiveProfileId() == id);
++    if (deleting_active && busy()) {
++      return ToShared(localization::console_settings_busy[lang]);
++    }
++    if (!store_.DeleteProfile(id)) {
++      return ToShared(localization::self_hosted_save_failed[lang]);
++    }
++    if (const auto* next = store_.ActiveProfile()) {
++      if (config.SetServerEndpoint(next->host, next->port) != 0) {
++        return ToShared(localization::self_hosted_save_failed[lang]);
++      }
++    } else if (config.IsSelfHosted()) {
++      if (config.SetSelfHosted(false) != 0) {
++        return ToShared(localization::self_hosted_save_failed[lang]);
++      }
++    }
++    if (deleting_active) {
++      return commit();
++    }
++    last_signature_.clear();
++    if (hooks.sync_ui_draft) hooks.sync_ui_draft();
++    return {};
++  }
++
++  return {};
++}
++
++void CustomPatchBridge::ApplyFileTransferNotificationStrings(
++    const slint::ComponentHandle<ui::FileTransferNotification>& window,
++    int language_index) const {
++  window->set_close_text(ToShared(SelectLocalized(
++      language_index, "一键关闭", "一鍵關閉", "Close", "Закрыть")));
++  window->set_mute_text(ToShared(SelectLocalized(
++      language_index, "不再弹出", "不再彈出", "Mute", "Скрыть")));
++}
++
++void CustomPatchBridge::ApplyClipboardNotificationStrings(
++    const slint::ComponentHandle<ui::ClipboardFileNotification>& window,
++    int language_index) const {
++  window->set_dismiss_label(ToShared(SelectLocalized(
++      language_index, "一键关闭", "一鍵關閉", "Close", "Закрыть")));
++}
++
++bool CustomPatchBridge::SetMuteTransferNotifications(
++    bool muted, const slint::ComponentHandle<ui::MainWindow>& main_window,
++    const slint::ComponentHandle<ui::MainWindow>& wall_window) {
++  if (!store_.SetMuteTransferNotifications(muted)) return false;
++  last_signature_.clear();
++  for (const auto* window_ptr : {&main_window, &wall_window}) {
++    if (window_ptr) {
++      (*window_ptr)->set_show_file_transfer_notification(!muted);
++    }
++  }
++  return true;
++}
++
++}  // namespace crossdesk
+diff --git a/apps/desktop/src/gui/features/settings/custom_patch_bridge.h b/apps/desktop/src/gui/features/settings/custom_patch_bridge.h
+new file mode 100644
+index 00000000..dc335ff8
+--- /dev/null
++++ b/apps/desktop/src/gui/features/settings/custom_patch_bridge.h
+@@ -0,0 +1,83 @@
++#ifndef CROSSDESK_GUI_FEATURES_SETTINGS_CUSTOM_PATCH_BRIDGE_H_
++#define CROSSDESK_GUI_FEATURES_SETTINGS_CUSTOM_PATCH_BRIDGE_H_
++
++#include <chrono>
++#include <functional>
++#include <memory>
++#include <string>
++
++#include "config_center/config_center.h"
++#include "config_center/self_hosted_profiles.h"
++#include "crossdesk_ui.h"
++#include "features/file_transfer/transfer_wave_dismissal.h"
++
++namespace crossdesk {
++
++// Encapsulates multi-profile self-hosted management and one-click file transfer
++// notification dismissal outside GuiApplication's main translation unit so
++// upstream updates rarely conflict with custom functionality.
++class CustomPatchBridge {
++ public:
++  struct ProfileActionHooks {
++    std::function<bool()> is_switching_busy;
++    std::function<bool()> publish_and_apply;
++    std::function<void()> sync_ui_draft;
++  };
++
++  CustomPatchBridge();
++
++  void Initialize(ConfigCenter& config);
++
++  void SyncWindowModels(
++      const slint::ComponentHandle<ui::MainWindow>& main_window,
++      const slint::ComponentHandle<ui::MainWindow>& wall_window,
++      const ConfigCenter& config,
++      const char* raw_self_hosted_identity,
++      bool sync_settings_draft = false);
++
++  slint::SharedString HandleProfileAction(
++      ConfigCenter& config,
++      int language_index,
++      const std::string& op,
++      const std::string& id,
++      const std::string& name,
++      const std::string& host,
++      const std::string& port,
++      const ProfileActionHooks& hooks);
++
++  void ApplyFileTransferNotificationStrings(
++      const slint::ComponentHandle<ui::FileTransferNotification>& window,
++      int language_index) const;
++
++  void ApplyClipboardNotificationStrings(
++      const slint::ComponentHandle<ui::ClipboardFileNotification>& window,
++      int language_index) const;
++
++  static std::string FormatSharedSelfHostedId(const char* raw_identity);
++
++  SelfHostedProfileStore& store() { return store_; }
++  const SelfHostedProfileStore& store() const { return store_; }
++
++  transfer_notification::WaveDismissal& wave_dismissal() {
++    return wave_dismissal_;
++  }
++
++  bool MuteTransferNotifications() const {
++    return store_.MuteTransferNotifications();
++  }
++
++  bool SetMuteTransferNotifications(
++      bool muted,
++      const slint::ComponentHandle<ui::MainWindow>& main_window,
++      const slint::ComponentHandle<ui::MainWindow>& wall_window);
++
++ private:
++  SelfHostedProfileStore store_;
++  transfer_notification::WaveDismissal wave_dismissal_;
++  std::shared_ptr<slint::VectorModel<ui::SelfHostedProfileEntry>> model_;
++  std::string last_signature_;
++};
++
++}  // namespace crossdesk
++
++#endif  // CROSSDESK_GUI_FEATURES_SETTINGS_CUSTOM_PATCH_BRIDGE_H_
+diff --git a/apps/desktop/src/gui/features/settings/settings_manager.cpp b/apps/desktop/src/gui/features/settings/settings_manager.cpp
+index 11b25e2c..96f4b18a 100644
+--- a/apps/desktop/src/gui/features/settings/settings_manager.cpp
++++ b/apps/desktop/src/gui/features/settings/settings_manager.cpp
+@@ -452,7 +452,11 @@ int SettingsManager::Load() {
+ 
+   lock.unlock();
+ 
+-  ActivateCachedPublicIdentity();
++  if (owner_.config_center_ && owner_.config_center_->IsSelfHosted()) {
++    LoadCachedSelfHostedIdentity();
++  } else {
++    ActivateCachedPublicIdentity();
++  }
+ 
+   legacy_history_ =
+       std::make_shared<Thumbnail>(owner_.cache_path_ + "/thumbnails/",
+@@ -567,10 +571,13 @@ bool SettingsManager::StagePendingPasswordChange(
+   }
+ 
+   std::lock_guard<std::mutex> lock(cache_mutex_);
++  const bool same_pending_namespace =
++      cache_v3_.pending_self_hosted == self_hosted &&
++      (self_hosted ||
++       (cache_v3_.pending_server_port == server_port &&
++        server_host == cache_v3_.pending_server_host));
+   if (cache_v3_.pending_identity[0] != '\0' &&
+-      (cache_v3_.pending_self_hosted != self_hosted ||
+-       cache_v3_.pending_server_port != server_port ||
+-       server_host != cache_v3_.pending_server_host ||
++      (!same_pending_namespace ||
+        request_id != cache_v3_.pending_request_id)) {
+     LOG_WARN("Refuse to overwrite an unresolved password change");
+     return false;
+@@ -593,10 +600,12 @@ std::string SettingsManager::PendingPasswordChangeIdentity(
+     std::string* request_id) const {
+   std::lock_guard<std::mutex> lock(cache_mutex_);
+   if (request_id) request_id->clear();
+-  if (cache_v3_.pending_identity[0] == '\0' ||
+-      cache_v3_.pending_self_hosted != self_hosted ||
+-      cache_v3_.pending_server_port != server_port ||
+-      server_host != cache_v3_.pending_server_host) {
++  const bool same_pending_namespace =
++      cache_v3_.pending_self_hosted == self_hosted &&
++      (self_hosted ||
++       (cache_v3_.pending_server_port == server_port &&
++        server_host == cache_v3_.pending_server_host));
++  if (cache_v3_.pending_identity[0] == '\0' || !same_pending_namespace) {
+     return {};
+   }
+   if (request_id) *request_id = cache_v3_.pending_request_id;
+diff --git a/apps/desktop/src/gui/ui/clipboard_file_notification.slint b/apps/desktop/src/gui/ui/clipboard_file_notification.slint
+index 4ceac2c2..46753c4a 100644
+--- a/apps/desktop/src/gui/ui/clipboard_file_notification.slint
++++ b/apps/desktop/src/gui/ui/clipboard_file_notification.slint
+@@ -1,5 +1,5 @@
+-import { DialogSurface, FontAwesomeIcons, IconButton } from "common.slint";
+-import { WorkbenchStyle } from "workbench_controls.slint";
++import { DialogSurface, FontAwesomeIcons, IconButton, ImGuiFontStyle } from "common.slint";
++import { WorkbenchStyle, WorkbenchButton } from "workbench_controls.slint";
+ import { UiSurface } from "ui_surface.slint";
+ 
+ // One quiet, receiving-side card for the whole clipboard selection.
+@@ -15,15 +15,28 @@ export component ClipboardFileNotification inherits Window {
+     in property <string> detail;
+     in property <string> summary;
+     in property <string> action-label;
++    in property <string> dismiss-label: "一键关闭";
+     in property <float> progress;
+     in property <bool> active;
+     in property <bool> completed;
+     in property <bool> failed;
+     in property <bool> unavailable;
+     callback action-requested;
++    callback dismissed;
+     private property <color> tone: root.failed ? #d92d20 : root.completed
+         ? WorkbenchStyle.success : root.active ? WorkbenchStyle.accent : WorkbenchStyle.muted;
+ 
++    forward-focus: key-handler;
++    key-handler := FocusScope {
++        key-pressed(event) => {
++            if event.text == Key.Escape {
++                root.dismissed();
++                return accept;
++            }
++            return reject;
++        }
++    }
++
+     DialogSurface {
+         width: parent.width; height: parent.height;
+         background: WorkbenchStyle.surface;
+@@ -56,18 +69,18 @@ export component ClipboardFileNotification inherits Window {
+         IconButton {
+             x: parent.width - 38px; y: 10px; width: 26px; height: 26px;
+             icon: FontAwesomeIcons.xmark; icon-size: 12px;
+-            tooltip: root.action-label;
++            tooltip: root.dismiss-label;
+             icon-color: WorkbenchStyle.muted;
+             hover-background: WorkbenchStyle.hover-surface;
+             pressed-background: WorkbenchStyle.pressed-surface;
+             accessible-role: button;
+-            accessible-label: root.action-label;
+-            accessible-action-default => { root.action-requested(); }
+-            clicked => { root.action-requested(); }
++            accessible-label: root.dismiss-label;
++            accessible-action-default => { root.dismissed(); }
++            clicked => { root.dismissed(); }
+         }
+         Rectangle {
+             visible: !root.unavailable;
+-            x: 16px; y: 65px; width: parent.width - 32px; height: 4px;
++            x: 16px; y: 63px; width: parent.width - 32px; height: 4px;
+             border-radius: 2px; background: WorkbenchStyle.separator;
+             Rectangle {
+                 x: 0px; y: 0px;
+@@ -76,18 +89,36 @@ export component ClipboardFileNotification inherits Window {
+                 animate width { duration: 120ms; }
+             }
+         }
+-        Text {
+-            x: 16px; y: 80px; width: parent.width - (root.unavailable ? 32px : 82px);
+-            height: root.unavailable ? 28px : 16px;
+-            text: root.summary; color: WorkbenchStyle.muted;
+-            font-size: 11px; overflow: elide; vertical-alignment: center;
+-            wrap: root.unavailable ? word-wrap : no-wrap;
+-        }
+-        Text {
+-            x: parent.width - 64px; y: 80px; width: 48px; height: 16px;
+-            text: root.active || root.completed ? round(root.progress * 100) + "%" : "";
+-            color: root.tone; font-size: 11px; font-weight: 600;
+-            horizontal-alignment: right; vertical-alignment: center;
++        HorizontalLayout {
++            x: 16px; y: 76px; width: parent.width - 32px; height: 24px; spacing: 6px;
++            Text {
++                horizontal-stretch: 1;
++                text: root.summary; color: WorkbenchStyle.muted;
++                font-size: 11px; overflow: elide; vertical-alignment: center;
++                wrap: root.unavailable ? word-wrap : no-wrap;
++            }
++            if !root.unavailable && (root.active || root.completed): Text {
++                text: round(root.progress * 100) + "%";
++                color: root.tone; font-size: 11px; font-weight: 600;
++                vertical-alignment: center;
++            }
++            if root.active: WorkbenchButton {
++                width: 52px; height: 22px;
++                text: root.action-label;
++                text-size: ImGuiFontStyle.body;
++                text-color: WorkbenchStyle.muted;
++                normal-outline-color: UiSurface.edge;
++                clicked => { root.action-requested(); }
++            }
++            WorkbenchButton {
++                width: 64px; height: 22px;
++                text: root.dismiss-label;
++                text-size: ImGuiFontStyle.body;
++                soft: true;
++                primary: true;
++                text-color: WorkbenchStyle.accent;
++                clicked => { root.dismissed(); }
++            }
+         }
+     }
+ }
+diff --git a/apps/desktop/src/gui/ui/crossdesk_ui.slint b/apps/desktop/src/gui/ui/crossdesk_ui.slint
+index ab04747c..5cf8c095 100644
+--- a/apps/desktop/src/gui/ui/crossdesk_ui.slint
++++ b/apps/desktop/src/gui/ui/crossdesk_ui.slint
+@@ -18,5 +18,6 @@ export { GalleryNetworkDevice } from "gallery_network_dialog.slint";
+ export { DeviceGroupOption } from "device_group_dialog.slint";
+ 
+ export { TrustedDeviceEntry, TrustStrings } from "trusted_devices.slint";
++export { SelfHostedProfileEntry, CustomPatchStrings } from "self_hosted_profiles_panel.slint";
+ 
+ export { FileBrowserWindow, BrowserEntry, BrowserTreeEntry, BrowserTask } from "file_browser.slint";
+diff --git a/apps/desktop/src/gui/ui/file_transfer_notification.slint b/apps/desktop/src/gui/ui/file_transfer_notification.slint
+index 7c0c0a38..a0ecbcca 100644
+--- a/apps/desktop/src/gui/ui/file_transfer_notification.slint
++++ b/apps/desktop/src/gui/ui/file_transfer_notification.slint
+@@ -21,17 +21,31 @@ export component FileTransferNotification inherits Window {
+     in property <bool> cancelled;
+     in property <bool> can-cancel;
+     in property <string> cancel-text;
++    in property <string> close-text: "一键关闭";
++    in property <string> mute-text: "不再弹出";
+     in property <bool> can-open;
+     callback open-requested;
+     callback dismissed;
++    callback mute-requested;
+     callback cancel-requested;
+ 
++    forward-focus: key-handler;
++    key-handler := FocusScope {
++        key-pressed(event) => {
++            if event.text == Key.Escape {
++                root.dismissed();
++                return accept;
++            }
++            return reject;
++        }
++    }
++
+     DialogSurface {
+         width: parent.width; height: parent.height;
+         background: WorkbenchStyle.surface;
+         outline-color: UiSurface.edge;
+         if root.can-open: TouchArea {
+-            width: parent.width; height: parent.height;
++            width: parent.width; height: parent.height - 36px;
+             mouse-cursor: pointer;
+             clicked => { root.open-requested(); }
+         }
+@@ -53,6 +67,7 @@ export component FileTransferNotification inherits Window {
+         IconButton {
+             x: parent.width - 40px; y: 8px; width: 28px; height: 28px;
+             icon: FontAwesomeIcons.xmark; icon-size: 14px;
++            tooltip: root.close-text;
+             icon-color: WorkbenchStyle.muted;
+             hover-background: WorkbenchStyle.hover-surface;
+             pressed-background: WorkbenchStyle.pressed-surface;
+@@ -93,26 +108,43 @@ export component FileTransferNotification inherits Window {
+             }
+         }
+         HorizontalLayout {
+-            x: 16px; y: 100px; width: parent.width - 32px; height: 24px; spacing: 12px;
++            x: 16px; y: 100px; width: parent.width - 32px; height: 24px; spacing: 6px;
+             Text {
+                 text: root.entry.size; color: WorkbenchStyle.muted;
+                 font-size: ImGuiFontStyle.body; vertical-alignment: center; overflow: elide;
+                 horizontal-stretch: 1;
+             }
+             if root.can-open: IconButton {
+-                width: 28px; height: 24px; horizontal-stretch: 0;
+-                icon: FontAwesomeIcons.arrow-up-right-from-square; icon-size: 13px;
++                width: 26px; height: 24px; horizontal-stretch: 0;
++                icon: FontAwesomeIcons.arrow-up-right-from-square; icon-size: 12px;
+                 tooltip: root.heading; tooltip-above: true;
+                 clicked => { root.open-requested(); }
+             }
+             if root.can-cancel: WorkbenchButton {
+-                width: 72px; height: 24px; horizontal-stretch: 0;
++                width: 56px; height: 24px; horizontal-stretch: 0;
+                 text: root.cancel-text;
+-                text-size: ImGuiFontStyle.base;
++                text-size: ImGuiFontStyle.body;
+                 text-color: WorkbenchStyle.muted;
+                 normal-outline-color: UiSurface.edge;
+                 clicked => { root.cancel-requested(); }
+             }
++            WorkbenchButton {
++                width: 68px; height: 24px; horizontal-stretch: 0;
++                text: root.mute-text;
++                text-size: ImGuiFontStyle.body;
++                text-color: WorkbenchStyle.muted;
++                normal-outline-color: UiSurface.edge;
++                clicked => { root.mute-requested(); }
++            }
++            WorkbenchButton {
++                width: 68px; height: 24px; horizontal-stretch: 0;
++                text: root.close-text;
++                text-size: ImGuiFontStyle.body;
++                soft: true;
++                primary: true;
++                text-color: WorkbenchStyle.accent;
++                clicked => { root.dismissed(); }
++            }
+         }
+     }
+ }
+diff --git a/apps/desktop/src/gui/ui/main_window.slint b/apps/desktop/src/gui/ui/main_window.slint
+index e396402b..c68d0906 100644
+--- a/apps/desktop/src/gui/ui/main_window.slint
++++ b/apps/desktop/src/gui/ui/main_window.slint
+@@ -1,6 +1,7 @@
+ import { LinuxTitlebar, LinuxTitlebarStyle } from "linux_titlebar.slint";
+ import { SurfaceSeparator, FlatSurface, UiSurface } from "ui_surface.slint";
+ import { TrustedDevicesDialog, TrustedDeviceEntry, TrustStrings } from "trusted_devices.slint";
++import { SelfHostedProfilesDialog, SelfHostedQuickMenu, SelfHostedProfileEntry, CustomPatchStrings } from "self_hosted_profiles_panel.slint";
+ import { ControllerEntry, ServerPanel, ServerStrings } from "server_window.slint";
+ import { LanStrings } from "lan_strings.slint";
+ import { SpecialSponsorStrip, SponsorDirectory } from "sponsor_strip.slint";
+@@ -1007,6 +1008,12 @@ export component MainWindow inherits Window {
+     in-out property <string> server-host: "";
+     in-out property <string> server-port: "";
+     in-out property <string> self-host-settings-error: "";
++    in property <[SelfHostedProfileEntry]> self-hosted-profiles;
++    in property <string> active-self-hosted-name;
++    in property <string> shared-self-hosted-id;
++    in-out property <bool> show-file-transfer-notification: true;
++    private property <bool> server-quick-menu-open: false;
++    callback self-hosted-profile-action(string, string, string, string, string) -> string;
+     in property <bool> settings-session-active: false;
+ 
+     callback copy-local-id() -> bool;
+@@ -1104,7 +1111,7 @@ export component MainWindow inherits Window {
+     in-out property <bool> release-welcome-open: false;
+     // Automatic prompts must not interrupt another dialog or menu.
+     private property <bool> main-unobstructed: !root.gallery-mode
+-        && !root.controller-panel-open && !root.menu-open && !root.settings-open
++        && !root.controller-panel-open && !root.menu-open && !root.server-quick-menu-open && !root.settings-open
+         && !root.self-host-settings-open && !root.about-open && !root.feedback-open
+         && !root.update-dialog-visible && !root.messages-open
+         && !root.confirm-registration && !root.update-confirm-open
+@@ -1376,6 +1383,10 @@ export component MainWindow inherits Window {
+                     if event.text == Key.Escape { root.cancel-settings(); root.settings-open = false; }
+                     return accept;
+                 }
++                if root.server-quick-menu-open {
++                    if event.text == Key.Escape { root.server-quick-menu-open = false; }
++                    return accept;
++                }
+                 return reject;
+             }
+         }
+@@ -2294,6 +2305,28 @@ export component MainWindow inherits Window {
+                         font-size: 11px; font-weight: 500;
+                     }
+                 }
++                if !root.lan-mode && !root.id-connections-blocked: WorkbenchButton {
++                    private property <string> server-pill-text: (root.self-hosted-enabled
++                        ? CustomPatchStrings.self-hosted-prefix() + (root.active-self-hosted-name != "" ? root.active-self-hosted-name : root.server-host)
++                        : CustomPatchStrings.official-badge()) + " ▾";
++                    width: min(180px, max(64px, server-pill-metrics.preferred-width + 18px));
++                    height: 20px;
++                    text: self.server-pill-text;
++                    text-size: 11px;
++                    text-color: root.self-hosted-enabled ? WorkbenchStyle.accent : WorkbenchStyle.muted-text;
++                    normal-background: root.self-hosted-enabled ? #eef4ff : #f4f6f9;
++                    normal-outline-color: UiSurface.edge;
++                    clicked => {
++                        root.menu-open = false;
++                        root.controller-panel-open = false;
++                        root.server-quick-menu-open = !root.server-quick-menu-open;
++                    }
++                    server-pill-metrics := Text {
++                        visible: false;
++                        text: parent.server-pill-text;
++                        font-size: 11px;
++                    }
++                }
+                 if status-bar.show-version: Text {
+                     text: root.current-version;
+                     horizontal-stretch: 0;
+@@ -2423,8 +2456,8 @@ export component MainWindow inherits Window {
+         }
+     }
+ 
+-    // Both toolbar dropdowns dismiss on an outside click.
+-    if !root.gallery-mode && (root.menu-open || root.controller-panel-open): TouchArea {
++    // Toolbar and status-bar dropdowns dismiss on an outside click.
++    if !root.gallery-mode && (root.menu-open || root.controller-panel-open || root.server-quick-menu-open): TouchArea {
+         x: 0px;
+         y: 0px;
+         width: parent.width;
+@@ -2434,6 +2467,9 @@ export component MainWindow inherits Window {
+             if root.controller-panel-open {
+                 root.controller-panel-open = false;
+                 controlled-button.focus();
++            } else if root.server-quick-menu-open {
++                root.server-quick-menu-open = false;
++                focus-sink.focus();
+             } else {
+                 root.menu-open = false;
+                 focus-sink.focus();
+@@ -2441,6 +2477,27 @@ export component MainWindow inherits Window {
+         }
+     }
+ 
++    if !root.gallery-mode && root.server-quick-menu-open: SelfHostedQuickMenu {
++        x: max(12px, parent.width - self.width - 20px);
++        y: max(12px, parent.height - self.height - 34px);
++        z: 10;
++        profiles: root.self-hosted-profiles;
++        self-hosted-enabled: root.self-hosted-enabled;
++        can-switch: !root.settings-session-active && !root.id-connections-blocked;
++        select-official => {
++            root.server-quick-menu-open = false;
++            root.self-hosted-profile-action("select-official", "", "", "", "");
++        }
++        select-profile(id) => {
++            root.server-quick-menu-open = false;
++            root.self-hosted-profile-action("select", id, "", "", "");
++        }
++        open-manager => {
++            root.server-quick-menu-open = false;
++            root.self-host-settings-open = true;
++        }
++    }
++
+     if !root.gallery-mode && root.controller-panel-open: ServerPanel {
+         x: controlled-button.x + controlled-button.width - self.width;
+         y: controlled-button.y + controlled-button.height + 6px;
+@@ -3491,7 +3548,9 @@ export component MainWindow inherits Window {
+                             }
+                             SettingsToggleRow { label: UiStrings.force-relay; checked <=> root.force-relay-enabled; enabled: !root.settings-session-active && !root.ip-only-draft; }
+                             SettingsToggleRow {
+-                                label: UiStrings.self-hosted;
++                                label: root.active-self-hosted-name != ""
++                                    ? UiStrings.self-hosted + " (" + root.active-self-hosted-name + ")"
++                                    : UiStrings.self-hosted;
+                                 label-reserve: self-host-edit.width + 84px;
+                                 checked <=> root.self-hosted-enabled; enabled: !root.settings-session-active && !root.ip-only-draft;
+                                 self-host-edit := SettingsButton {
+@@ -3603,8 +3662,9 @@ export component MainWindow inherits Window {
+                             }
+                         }
+                         SettingsGroup {
+-                            title: GalleryStrings.texts[122]; rows: 2;
++                            title: GalleryStrings.texts[122]; rows: 3;
+                             SettingsToggleRow { label: UiStrings.save-remote-previews; checked <=> root.save-remote-previews; }
++                            SettingsToggleRow { label: CustomPatchStrings.show-transfer-prompt-setting(); checked <=> root.show-file-transfer-notification; }
+                             SettingsRow {
+                                 label: UiStrings.file-save-path; enabled: !root.settings-session-active; divider: false;
+                                 SettingsButton { x: parent.width - 116px; y: 4px; width: 104px; height: 28px; text: root.file-save-path == "" ? UiStrings.default-desktop : root.file-save-path; enabled: !root.settings-session-active; clicked => { root.browse-save-path(); } }
+@@ -3746,44 +3806,21 @@ export component MainWindow inherits Window {
+         action(action, id, key) => { root.trust-action(action, id, key); }
+     }
+ 
+-    if root.self-host-settings-open: Rectangle {
+-        background: #15223835;
++    if root.self-host-settings-open: SelfHostedProfilesDialog {
+         z: 49;
+-        TouchArea { clicked => { focus-sink.focus(); } }
+-        DialogSurface {
+-            x: (parent.width - self.width) / 2;
+-            y: (parent.height - self.height) / 2;
+-            width: min(parent.width - 32px, max(360px, self-host-title.preferred-width + 36px));
+-            height: root.self-host-settings-error == "" ? 266px : 322px;
+-            border-radius: UiRadius.surface; outline-color: UiSurface.edge; background: #f8fafc;
+-            TouchArea { clicked => { focus-sink.focus(); } }
+-            self-host-title := Text {
+-                x: 18px; y: 18px; width: parent.width - 36px; height: 24px;
+-                text: UiStrings.self-hosted-settings; font-size: 16px; font-weight: 600; color: #22324a;
+-                overflow: elide;
+-            }
+-            Text { x: 18px; y: 56px; width: parent.width - 36px; height: 20px; text: UiStrings.server-host; color: #34445a; font-size: 12px; overflow: elide; vertical-alignment: center; }
+-            RoundedLineEdit {
+-                x: 18px; y: 80px; width: parent.width - 36px; height: 30px;
+-                surrounding-background: #f8fafc;
+-                normal-outline-color: UiSurface.edge;
+-                text <=> root.server-host;
+-            }
+-            Text { x: 18px; y: 120px; width: parent.width - 36px; height: 20px; text: UiStrings.server-port; color: #34445a; font-size: 12px; overflow: elide; vertical-alignment: center; }
+-            RoundedLineEdit {
+-                x: 18px; y: 144px; width: parent.width - 36px; height: 30px;
+-                surrounding-background: #f8fafc;
+-                normal-outline-color: UiSurface.edge;
+-                text <=> root.server-port; input-type: InputType.number;
+-            }
+-            if root.self-host-settings-error != "": Text {
+-                x: 18px; y: 186px; width: parent.width - 36px; height: 48px;
+-                text: root.self-host-settings-error; color: #c53e3e; font-size: 11px; wrap: word-wrap;
+-            }
+-            SurfaceSeparator { x: 18px; y: parent.height - 66px; width: parent.width - 36px; height: 1px; outline-color: UiSurface.separator; }
+-            SettingsButton { x: parent.width - 114px; y: parent.height - 50px; width: 92px; primary: true; text: UiStrings.ok; clicked => { if root.save-self-hosted-settings() { root.self-host-settings-open = false; } } }
+-            SettingsButton { x: parent.width - 124px - self.width; y: parent.height - 50px; width: max(80px, self.label-width); text: UiStrings.cancel; clicked => { root.cancel-self-hosted-settings(); root.self-host-settings-open = false; } }
++        profiles: root.self-hosted-profiles;
++        self-hosted-enabled: root.self-hosted-enabled;
++        editable: !root.settings-session-active && !root.ip-only-draft;
++        shared-self-hosted-id: root.shared-self-hosted-id;
++        server-host-label: UiStrings.server-host;
++        server-port-label: UiStrings.server-port;
++        close-label: MessageStrings.close;
++        cancel-label: UiStrings.cancel;
++        error <=> root.self-host-settings-error;
++        profile-action(op, id, name, host, port) => {
++            return root.self-hosted-profile-action(op, id, name, host, port);
+         }
++        close => { root.self-host-settings-open = false; }
+     }
+ 
+     if root.release-welcome-open && root.main-unobstructed: Rectangle {
+diff --git a/apps/desktop/src/gui/ui/self_hosted_profiles_panel.slint b/apps/desktop/src/gui/ui/self_hosted_profiles_panel.slint
+new file mode 100644
+index 00000000..95b35dbf
+--- /dev/null
++++ b/apps/desktop/src/gui/ui/self_hosted_profiles_panel.slint
+@@ -0,0 +1,615 @@
++import { SettingsDialog, SettingsButton } from "settings_controls.slint";
++import { WorkbenchStyle } from "workbench_controls.slint";
++import { ScrollView } from "std-widgets.slint";
++import { FlatSurface, SurfaceSeparator, UiSurface } from "ui_surface.slint";
++import { UiRadius } from "ui_radius.slint";
++import { RoundedLineEdit } from "rounded_line_edit.slint";
++import { FontAwesomeIcons, ControlStyle } from "common.slint";
++import { GalleryStrings } from "device_strings.slint";
++
++export struct SelfHostedProfileEntry {
++    id: string,
++    name: string,
++    host: string,
++    port: string,
++    endpoint: string,
++    active: bool,
++}
++
++export global CustomPatchStrings {
++    public pure function tx(zh-hans: string, zh-hant: string, en: string, ru: string) -> string {
++        if GalleryStrings.language == 0 { return zh-hans; }
++        if GalleryStrings.language == 3 { return zh-hant; }
++        if GalleryStrings.language == 2 { return ru; }
++        return en;
++    }
++
++    public pure function dialog-title() -> string {
++        return self.tx("自托管多配置管理", "自託管多組態管理", "Self-Hosted Profiles", "Профили своих серверов");
++    }
++    public pure function shared-identity-hint(local-id: string) -> string {
++        if local-id != "" {
++            return self.tx(
++                "所有自托管配置共用同一本机 ID 与密码（当前自托管 ID：" + local-id + "）",
++                "所有自託管組態共用同一本機 ID 與密碼（目前自託管 ID：" + local-id + "）",
++                "All self-hosted profiles share the same local ID & password (ID: " + local-id + ")",
++                "Все профили используют единый локальный ID и пароль (ID: " + local-id + ")"
++            );
++        }
++        return self.tx(
++            "所有自托管配置均共用同一套本机 ID 与连接密码，可随时一键切换。",
++            "所有自託管組態均共用同一套本機 ID 與連線密碼，可隨時一鍵切換。",
++            "All self-hosted profiles share the same local ID and password.",
++            "Все профили используют один и тот же локальный ID и пароль."
++        );
++    }
++    public pure function official-server() -> string {
++        return self.tx("官方默认服务器", "官方預設伺服器", "Official Default Server", "Официальный сервер");
++    }
++    public pure function official-badge() -> string {
++        return self.tx("官方服务", "官方服務", "Official", "Офиц.");
++    }
++    public pure function self-hosted-prefix() -> string {
++        return self.tx("自托管 · ", "自託管 · ", "Self-hosted · ", "Свой · ");
++    }
++    public pure function active-badge() -> string {
++        return self.tx("当前使用", "目前使用", "Active", "Активен");
++    }
++    public pure function selected-badge() -> string {
++        return self.tx("待启用", "待啟用", "Selected", "Выбран");
++    }
++    public pure function use-now() -> string {
++        return self.tx("切换", "切換", "Switch", "Выбрать");
++    }
++    public pure function edit-label() -> string {
++        return self.tx("编辑", "編輯", "Edit", "Изменить");
++    }
++    public pure function delete-label() -> string {
++        return self.tx("删除", "刪除", "Delete", "Удалить");
++    }
++    public pure function add-profile() -> string {
++        return self.tx("新增自托管配置", "新增自託管組態", "Add Profile", "Добавить профиль");
++    }
++    public pure function edit-profile() -> string {
++        return self.tx("编辑自托管配置", "編輯自託管組態", "Edit Profile", "Изменить профиль");
++    }
++    public pure function profile-name-label() -> string {
++        return self.tx("配置名称（选填）", "組態名稱（選填）", "Profile name (optional)", "Имя профиля (необяз.)");
++    }
++    public pure function profile-name-placeholder() -> string {
++        return self.tx("例如：公司内网 / 家里公网", "例如：公司內網 / 家裡公網", "e.g. Office LAN / Home WAN", "Напр.: Офис / Дом");
++    }
++    public pure function save-only() -> string {
++        return self.tx("仅保存", "僅儲存", "Save", "Сохранить");
++    }
++    public pure function save-and-switch() -> string {
++        return self.tx("保存并启用", "儲存並啟用", "Save & Use", "Сохранить и вкл.");
++    }
++    public pure function manage-profiles() -> string {
++        return self.tx("管理自托管配置…", "管理自託管組態…", "Manage self-hosted profiles…", "Управление профилями…");
++    }
++    public pure function empty-profiles() -> string {
++        return self.tx("尚未添加自托管配置，请在下方填写并保存。", "尚未新增自託管組態，請在下方填寫並儲存。", "No self-hosted profiles yet. Add one below.", "Профили ещё не добавлены.");
++    }
++    public pure function close-transfer-prompt() -> string {
++        return self.tx("一键关闭", "一鍵關閉", "Close", "Закрыть");
++    }
++    public pure function mute-transfer-prompt() -> string {
++        return self.tx("不再弹出", "不再彈出", "Don't show", "Не показывать");
++    }
++    public pure function show-transfer-prompt-setting() -> string {
++        return self.tx("显示文件传输提示框", "顯示檔案傳輸提示框", "Show file transfer popup", "Всплывающее окно передачи файлов");
++    }
++}
++
++export component SelfHostedQuickMenu inherits FlatSurface {
++    in property <[SelfHostedProfileEntry]> profiles;
++    in property <bool> self-hosted-enabled: false;
++    in property <bool> can-switch: true;
++    callback select-official();
++    callback select-profile(string);
++    callback open-manager();
++
++    width: 248px;
++    height: menu-layout.preferred-height;
++    background: WorkbenchStyle.surface;
++    outline-color: UiSurface.edge;
++    border-radius: UiRadius.menu;
++    TouchArea { }
++
++    menu-layout := VerticalLayout {
++        padding: 6px;
++        spacing: 2px;
++
++        official-row := Rectangle {
++            height: 30px;
++            border-radius: UiRadius.control;
++            background: !root.can-switch ? transparent
++                : official-touch.pressed ? WorkbenchStyle.pressed-surface
++                : official-touch.has-hover ? WorkbenchStyle.hover-surface
++                : !root.self-hosted-enabled ? #eef5fd : transparent;
++            HorizontalLayout {
++                padding-left: 10px;
++                padding-right: 10px;
++                spacing: 8px;
++                Text {
++                    width: 14px;
++                    text: !root.self-hosted-enabled ? FontAwesomeIcons.check : "";
++                    font-family: "Font Awesome 6 Free";
++                    font-weight: 900;
++                    font-size: 11px;
++                    color: WorkbenchStyle.accent;
++                    vertical-alignment: center;
++                }
++                Text {
++                    horizontal-stretch: 1;
++                    text: CustomPatchStrings.official-server();
++                    font-size: 12px;
++                    font-weight: !root.self-hosted-enabled ? 600 : 400;
++                    color: !root.can-switch ? WorkbenchStyle.muted : WorkbenchStyle.text;
++                    vertical-alignment: center;
++                    overflow: elide;
++                }
++            }
++            official-touch := TouchArea {
++                enabled: root.can-switch;
++                mouse-cursor: pointer;
++                clicked => { root.select-official(); }
++            }
++        }
++
++        for profile in root.profiles: Rectangle {
++            height: 36px;
++            border-radius: UiRadius.control;
++            background: !root.can-switch ? transparent
++                : row-touch.pressed ? WorkbenchStyle.pressed-surface
++                : row-touch.has-hover ? WorkbenchStyle.hover-surface
++                : (root.self-hosted-enabled && profile.active) ? #eef5fd : transparent;
++            HorizontalLayout {
++                padding-left: 10px;
++                padding-right: 10px;
++                spacing: 8px;
++                Text {
++                    width: 14px;
++                    text: (root.self-hosted-enabled && profile.active) ? FontAwesomeIcons.check : "";
++                    font-family: "Font Awesome 6 Free";
++                    font-weight: 900;
++                    font-size: 11px;
++                    color: WorkbenchStyle.accent;
++                    vertical-alignment: center;
++                }
++                VerticalLayout {
++                    horizontal-stretch: 1;
++                    alignment: center;
++                    spacing: 1px;
++                    Text {
++                        text: profile.name;
++                        font-size: 12px;
++                        font-weight: (root.self-hosted-enabled && profile.active) ? 600 : 400;
++                        color: !root.can-switch ? WorkbenchStyle.muted : WorkbenchStyle.text;
++                        overflow: elide;
++                    }
++                    if profile.endpoint != profile.name: Text {
++                        text: profile.endpoint;
++                        font-size: 10px;
++                        color: WorkbenchStyle.muted;
++                        overflow: elide;
++                    }
++                }
++            }
++            row-touch := TouchArea {
++                enabled: root.can-switch;
++                mouse-cursor: pointer;
++                clicked => { root.select-profile(profile.id); }
++            }
++        }
++
++        Rectangle {
++            height: 7px;
++            SurfaceSeparator {
++                x: 6px; y: 3px;
++                width: parent.width - 12px;
++                height: 1px;
++                outline-color: UiSurface.separator;
++            }
++        }
++
++        manage-row := Rectangle {
++            height: 30px;
++            border-radius: UiRadius.control;
++            background: manage-touch.pressed ? WorkbenchStyle.pressed-surface
++                : manage-touch.has-hover ? WorkbenchStyle.hover-surface : transparent;
++            HorizontalLayout {
++                padding-left: 10px;
++                padding-right: 10px;
++                spacing: 8px;
++                Text {
++                    width: 14px;
++                    text: FontAwesomeIcons.pen;
++                    font-family: "Font Awesome 6 Free";
++                    font-weight: 900;
++                    font-size: 11px;
++                    color: ControlStyle.icon;
++                    vertical-alignment: center;
++                }
++                Text {
++                    horizontal-stretch: 1;
++                    text: CustomPatchStrings.manage-profiles();
++                    font-size: 12px;
++                    color: WorkbenchStyle.accent;
++                    vertical-alignment: center;
++                    overflow: elide;
++                }
++            }
++            manage-touch := TouchArea {
++                mouse-cursor: pointer;
++                clicked => { root.open-manager(); }
++            }
++        }
++    }
++}
++
++export component SelfHostedProfilesDialog inherits Rectangle {
++    in property <[SelfHostedProfileEntry]> profiles;
++    in property <bool> self-hosted-enabled: false;
++    in property <bool> editable: true;
++    in property <string> shared-self-hosted-id;
++    in property <string> server-host-label: "Server address";
++    in property <string> server-port-label: "Signaling port";
++    in property <string> close-label: "Close";
++    in property <string> cancel-label: "Cancel";
++    in-out property <string> error;
++
++    private property <bool> editor-open: root.profiles.length == 0;
++    private property <string> editing-id: "";
++    private property <string> draft-name: "";
++    private property <string> draft-host: "";
++    private property <string> draft-port: "9099";
++
++    // op: "select-official" | "select" | "save" | "save-and-use" | "delete"
++    // returns empty string on success, or localized error text on failure.
++    callback profile-action(string, string, string, string, string) -> string;
++    callback close();
++
++    public function begin-add() {
++        root.editing-id = "";
++        root.draft-name = "";
++        root.draft-host = "";
++        root.draft-port = "9099";
++        root.error = "";
++        root.editor-open = true;
++    }
++
++    background: #15223835;
++    TouchArea { }
++    forward-focus: focus-scope;
++    focus-scope := FocusScope {
++        key-pressed(event) => {
++            if event.text == Key.Escape {
++                if root.editor-open && root.profiles.length > 0 {
++                    root.editor-open = false;
++                    root.error = "";
++                } else {
++                    root.close();
++                }
++                return accept;
++            }
++            return reject;
++        }
++    }
++
++    dialog := SettingsDialog {
++        private property <length> scrollbar-gutter: 22px;
++        x: (parent.width - self.width) / 2;
++        y: (parent.height - self.height) / 2;
++        width: min(520px, parent.width - 32px);
++        height: min(440px, parent.height - 32px);
++        min-width: 0px; max-width: parent.width - 32px;
++        min-height: 0px; max-height: parent.height - 32px;
++        title: CustomPatchStrings.dialog-title();
++        badge-count: root.profiles.length;
++        close-label: root.close-label;
++        action-text: !root.editor-open && root.editable ? "+ " + CustomPatchStrings.add-profile() : "";
++        action-enabled: root.editable;
++        action => { root.begin-add(); }
++        close => { root.close(); }
++
++        ScrollView {
++            x: 24px;
++            y: dialog.content-top;
++            width: parent.width - 48px;
++            height: parent.height - self.y - 20px;
++            viewport-width: self.visible-width;
++            viewport-height: content.preferred-height;
++
++            content := VerticalLayout {
++                width: parent.visible-width - dialog.scrollbar-gutter;
++                height: self.preferred-height;
++                spacing: 10px;
++
++                Rectangle {
++                    background: #eef4ff;
++                    border-radius: UiRadius.control;
++                    height: hint-layout.preferred-height;
++                    hint-layout := VerticalLayout {
++                        padding: 10px;
++                        Text {
++                            text: CustomPatchStrings.shared-identity-hint(root.shared-self-hosted-id);
++                            font-size: 11px;
++                            color: #285192;
++                            wrap: word-wrap;
++                        }
++                    }
++                }
++
++                // Official server row
++                FlatSurface {
++                    height: 48px;
++                    background: white;
++                    outline-color: !root.self-hosted-enabled ? WorkbenchStyle.accent : UiSurface.edge;
++                    border-radius: UiRadius.control;
++                    HorizontalLayout {
++                        padding-left: 12px;
++                        padding-right: 12px;
++                        spacing: 8px;
++                        VerticalLayout {
++                            alignment: center;
++                            horizontal-stretch: 1;
++                            Text {
++                                text: CustomPatchStrings.official-server();
++                                font-size: 12px;
++                                font-weight: 600;
++                                color: WorkbenchStyle.text;
++                                overflow: elide;
++                            }
++                        }
++                        if !root.self-hosted-enabled: Rectangle {
++                            width: official-active-label.preferred-width + 16px;
++                            height: 22px;
++                            y: (parent.height - self.height) / 2;
++                            border-radius: 11px;
++                            background: #e6f6ee;
++                            official-active-label := Text {
++                                text: CustomPatchStrings.active-badge();
++                                font-size: 11px;
++                                font-weight: 600;
++                                color: WorkbenchStyle.success;
++                                horizontal-alignment: center;
++                                vertical-alignment: center;
++                            }
++                        }
++                        if root.self-hosted-enabled: SettingsButton {
++                            y: (parent.height - self.height) / 2;
++                            width: max(68px, self.label-width);
++                            height: 28px;
++                            text-size: 11px;
++                            text: CustomPatchStrings.use-now();
++                            enabled: root.editable;
++                            clicked => {
++                                root.error = root.profile-action("select-official", "", "", "", "");
++                            }
++                        }
++                    }
++                }
++
++                if root.profiles.length == 0: Text {
++                    text: CustomPatchStrings.empty-profiles();
++                    font-size: 12px;
++                    color: WorkbenchStyle.muted;
++                    wrap: word-wrap;
++                }
++
++                for entry in root.profiles: FlatSurface {
++                    height: 56px;
++                    background: white;
++                    outline-color: (root.self-hosted-enabled && entry.active) ? WorkbenchStyle.accent : UiSurface.edge;
++                    border-radius: UiRadius.control;
++                    HorizontalLayout {
++                        padding-left: 12px;
++                        padding-right: 12px;
++                        spacing: 6px;
++                        VerticalLayout {
++                            alignment: center;
++                            horizontal-stretch: 1;
++                            min-width: 0px;
++                            spacing: 2px;
++                            HorizontalLayout {
++                                spacing: 6px;
++                                Text {
++                                    text: entry.name;
++                                    font-size: 12px;
++                                    font-weight: 600;
++                                    color: WorkbenchStyle.text;
++                                    overflow: elide;
++                                    vertical-alignment: center;
++                                }
++                                if entry.active: Rectangle {
++                                    width: badge-text.preferred-width + 14px;
++                                    height: 18px;
++                                    border-radius: 9px;
++                                    background: root.self-hosted-enabled ? #e6f6ee : #e8efff;
++                                    badge-text := Text {
++                                        text: root.self-hosted-enabled
++                                            ? CustomPatchStrings.active-badge()
++                                            : CustomPatchStrings.selected-badge();
++                                        font-size: 10px;
++                                        font-weight: 600;
++                                        color: root.self-hosted-enabled ? WorkbenchStyle.success : WorkbenchStyle.accent;
++                                        horizontal-alignment: center;
++                                        vertical-alignment: center;
++                                    }
++                                }
++                            }
++                            Text {
++                                text: entry.endpoint;
++                                font-size: 11px;
++                                color: WorkbenchStyle.muted;
++                                overflow: elide;
++                            }
++                        }
++                        if !(root.self-hosted-enabled && entry.active): SettingsButton {
++                            y: (parent.height - self.height) / 2;
++                            width: max(60px, self.label-width);
++                            height: 28px;
++                            text-size: 11px;
++                            primary: true;
++                            text: CustomPatchStrings.use-now();
++                            enabled: root.editable;
++                            clicked => {
++                                root.error = root.profile-action("select", entry.id, "", "", "");
++                            }
++                        }
++                        SettingsButton {
++                            y: (parent.height - self.height) / 2;
++                            width: max(54px, self.label-width);
++                            height: 28px;
++                            text-size: 11px;
++                            quiet: true;
++                            text: CustomPatchStrings.edit-label();
++                            enabled: root.editable;
++                            clicked => {
++                                root.editing-id = entry.id;
++                                root.draft-name = entry.name == entry.endpoint ? "" : entry.name;
++                                root.draft-host = entry.host;
++                                root.draft-port = entry.port;
++                                root.error = "";
++                                root.editor-open = true;
++                            }
++                        }
++                        SettingsButton {
++                            y: (parent.height - self.height) / 2;
++                            width: max(54px, self.label-width);
++                            height: 28px;
++                            text-size: 11px;
++                            quiet: true;
++                            destructive: true;
++                            text: CustomPatchStrings.delete-label();
++                            enabled: root.editable;
++                            clicked => {
++                                root.error = root.profile-action("delete", entry.id, "", "", "");
++                                if root.editing-id == entry.id {
++                                    root.editing-id = "";
++                                    root.editor-open = root.profiles.length == 0;
++                                }
++                            }
++                        }
++                    }
++                }
++
++                if root.editor-open || root.profiles.length == 0: FlatSurface {
++                    height: editor-layout.preferred-height;
++                    background: white;
++                    outline-color: UiSurface.edge;
++                    border-radius: UiRadius.control;
++                    editor-layout := VerticalLayout {
++                        padding: 14px;
++                        spacing: 8px;
++                        Text {
++                            text: root.editing-id == ""
++                                ? CustomPatchStrings.add-profile()
++                                : CustomPatchStrings.edit-profile();
++                            font-size: 13px;
++                            font-weight: 600;
++                            color: WorkbenchStyle.text;
++                        }
++                        Text {
++                            text: CustomPatchStrings.profile-name-label();
++                            font-size: 12px;
++                            color: #34445a;
++                        }
++                        RoundedLineEdit {
++                            height: 30px;
++                            surrounding-background: white;
++                            normal-outline-color: UiSurface.edge;
++                            enabled: root.editable;
++                            placeholder-text: CustomPatchStrings.profile-name-placeholder();
++                            text <=> root.draft-name;
++                        }
++                        Text {
++                            text: root.server-host-label;
++                            font-size: 12px;
++                            color: #34445a;
++                        }
++                        RoundedLineEdit {
++                            height: 30px;
++                            surrounding-background: white;
++                            normal-outline-color: UiSurface.edge;
++                            enabled: root.editable;
++                            placeholder-text: "example.com / 192.168.1.10";
++                            text <=> root.draft-host;
++                        }
++                        Text {
++                            text: root.server-port-label;
++                            font-size: 12px;
++                            color: #34445a;
++                        }
++                        RoundedLineEdit {
++                            height: 30px;
++                            surrounding-background: white;
++                            normal-outline-color: UiSurface.edge;
++                            enabled: root.editable;
++                            input-type: InputType.number;
++                            text <=> root.draft-port;
++                        }
++                        if root.error != "": Text {
++                            text: root.error;
++                            font-size: 11px;
++                            color: #c53e3e;
++                            wrap: word-wrap;
++                        }
++                        HorizontalLayout {
++                            spacing: 8px;
++                            alignment: end;
++                            if root.profiles.length > 0: SettingsButton {
++                                width: max(68px, self.label-width);
++                                height: 30px;
++                                text: root.cancel-label;
++                                clicked => {
++                                    root.editor-open = false;
++                                    root.editing-id = "";
++                                    root.error = "";
++                                }
++                            }
++                            SettingsButton {
++                                width: max(76px, self.label-width);
++                                height: 30px;
++                                text: CustomPatchStrings.save-only();
++                                enabled: root.editable;
++                                clicked => {
++                                    let err = root.profile-action("save", root.editing-id, root.draft-name, root.draft-host, root.draft-port);
++                                    root.error = err;
++                                    if err == "" {
++                                        root.editor-open = false;
++                                        root.editing-id = "";
++                                    }
++                                }
++                            }
++                            SettingsButton {
++                                width: max(96px, self.label-width);
++                                height: 30px;
++                                primary: true;
++                                text: CustomPatchStrings.save-and-switch();
++                                enabled: root.editable;
++                                clicked => {
++                                    let err = root.profile-action("save-and-use", root.editing-id, root.draft-name, root.draft-host, root.draft-port);
++                                    root.error = err;
++                                    if err == "" {
++                                        root.editor-open = false;
++                                        root.editing-id = "";
++                                    }
++                                }
++                            }
++                        }
++                    }
++                }
++
++                if !root.editor-open && root.error != "": Text {
++                    text: root.error;
++                    font-size: 11px;
++                    color: #c53e3e;
++                    wrap: word-wrap;
++                }
++            }
++        }
++    }
++}
