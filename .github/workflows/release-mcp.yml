@@ -164,7 +164,7 @@ jobs:
           npm --prefix apps/mcp run pack:npm -- --native-package-dir "$native_package_dir"
           mcp_archive=$(find build/npm-mcp -maxdepth 1 -name '*.tgz' -type f)
           test -n "$mcp_archive" && test "$(printf '%s\n' "$mcp_archive" | wc -l)" -eq 1
-          output="$GITHUB_WORKSPACE/crossdesk-sp-mcp-${{ matrix.target }}-$SP_VERSION.tgz"
+          output="../crossdesk-sp-mcp-${{ matrix.target }}-$SP_VERSION.tgz"
           cp "$mcp_archive" "$output"
           tar -tzf "$output" > "$native_dir/entries"
           binary=crossdesk-cli
