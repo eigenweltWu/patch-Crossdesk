@@ -1,6 +1,8 @@
 # CrossDesk 定制补丁
 
-补丁版本 **SP 1.0.3**。Windows 无人值守服务使用当前信令端点绑定的证书。升级时，桌面端可用已保存的证书修复旧版后台配置里的空绑定。桌面端按信令服务器分别保存设备 ID 和连接密码，切回原服务器时恢复对应身份。补丁基于官方 `dev` 提交 `a03fd3ff`，对应 `v1.7.9-14-ga03fd3ff`。官方版本号继续用于 CrossDesk 的更新比较，桌面端的版本显示另附 SP 号。自动化工具可以读取 [sp-version.json](sp-version.json) 的 `sp_version`、`upstream_commit` 和 `minirtc_commit`，也可以执行 `python3 apply_patch.py --version`。
+补丁版本 **SP 1.0.4**。桌面端每次启动时都会在后台检查 GitHub Releases 上的 SP 更新。发现适用的新版本时，可在客户端确认安装。安装前会验证 Ed25519 签名、安装包大小和 SHA-256。SP 1.0.3 及更早版本首次升级需要手动安装。请从 [GitHub Releases](https://github.com/eigenweltWu/patch-Crossdesk/releases/latest) 选择对应平台的安装包。
+
+Windows 无人值守服务使用当前信令端点绑定的证书。升级时，桌面端可用已保存的证书修复旧版后台配置里的空绑定。桌面端按信令服务器分别保存设备 ID 和连接密码，切回原服务器时恢复对应身份。补丁基于官方 `dev` 提交 `a03fd3ff`，对应 `v1.7.9-14-ga03fd3ff`。桌面端保留官方基础版本，独立比较 SP 版本。自动化工具可以读取 [sp-version.json](sp-version.json) 的 `sp_version`、`upstream_commit` 和 `minirtc_commit`，也可以执行 `python3 apply_patch.py --version`。
 
 ## 使用
 
@@ -14,7 +16,7 @@
 
 ## 安装和升级
 
-从官方源码目录旁边执行以下命令。Windows 可以使用 `python` 或对应的 `apply_patch.ps1`。已应用原无版本补丁的工作区可直接升级。SP 1.0.0、1.0.1 和 1.0.2 的工作区均可直接升级。脚本使用对应版本的补丁计算迁移差异。
+从官方源码目录旁边执行以下命令。Windows 可以使用 `python` 或对应的 `apply_patch.ps1`。已应用原无版本补丁的工作区可直接升级。SP 1.0.0、1.0.1、1.0.2 和 1.0.3 的工作区均可直接升级。脚本使用对应版本的补丁计算迁移差异。
 
 ~~~sh
 git -C crossdesk submodule update --init --recursive
@@ -45,6 +47,8 @@ node --test tests/sp-routes.test.mjs
 
 如使用源码构建的 MCP，启动命令可采用 `node apps/mcp/dist/main.js serve --stdio --native-binary <本次构建的原生 CLI 绝对路径>`。带私有证书的路由需要配套的 CLI 和 MiniRTC。
 
+三平台安装包的构建、签名和发布步骤见 [发布说明](RELEASE.md)。
+
 ### 跟进官方版本
 
 ~~~sh
@@ -55,4 +59,4 @@ python3 crossdesk-custom-patch/apply_patch.py --check crossdesk
 python3 crossdesk-custom-patch/apply_patch.py crossdesk
 ~~~
 
-`overlay/` 存放新增文件，`hooks.patch` 记录对上游已有文件的修改，`legacy/sp-1.0.2.patch`、`legacy/sp-1.0.1.patch`、`legacy/sp-1.0.0.patch` 和 `legacy/unversioned.patch` 依次用于迁移旧安装。完成源码调整后运行 `python3 crossdesk-custom-patch/apply_patch.py --export crossdesk`，同步补丁包及版本清单。导出仅更新补丁已收录的文件。SP 版本的源码定义在 `apps/desktop/src/config_center/custom_patch_version.h`。
+`overlay/` 存放新增文件，`hooks.patch` 记录对上游已有文件的修改，`legacy/sp-1.0.3.patch`、`legacy/sp-1.0.2.patch`、`legacy/sp-1.0.1.patch`、`legacy/sp-1.0.0.patch` 和 `legacy/unversioned.patch` 依次用于迁移旧安装。完成源码调整后运行 `python3 crossdesk-custom-patch/apply_patch.py --export crossdesk`，同步补丁包及版本清单。导出仅更新补丁已收录的文件。SP 版本的源码定义在 `apps/desktop/src/config_center/custom_patch_version.h`。

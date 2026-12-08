@@ -237,7 +237,7 @@ index d52c1d3daa504d5add9185c67e461940883fd4b0..d8cebb2b41f888c89caee8c02ff6094c
    int Load(LoadMode mode = LoadMode::RepairFile);
    int Save();
 diff --git a/apps/desktop/src/gui/application/gui_application.cpp b/apps/desktop/src/gui/application/gui_application.cpp
-index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f866875ee0864a2c7c9f6f29ecd9c0e023fa0fcc 100644
+index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..54d8e6fcd108bff3fd008f3aad8064b7717188e5 100644
 --- a/apps/desktop/src/gui/application/gui_application.cpp
 +++ b/apps/desktop/src/gui/application/gui_application.cpp
 @@ -1,5 +1,6 @@
@@ -267,6 +267,15 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f866875ee0864a2c7c9f6f29ecd9c0e0
  #ifdef _WIN32
    // Older credential caches and trust stores are available after settings initialization.
    std::string autostart_migration_error;
+@@ -1716,7 +1712,7 @@ int GuiApplication::Run(bool login_launch) {
+   LOG_INFO("Slint backend: {}; {}", backend.backend, backend.diagnostic);
+ #endif
+   InitializeModules();
+-  update_checker_ = std::make_unique<UpdateChecker>(CROSSDESK_VERSION);
++  update_checker_ = std::make_unique<UpdateChecker>(CROSSDESK_SP_VERSION);
+ #if CROSSDESK_HAS_UPDATER
+   updater_ = std::make_unique<updater::Controller>(path_manager_->GetCachePath());
+ #endif
 @@ -1763,6 +1759,7 @@ int GuiApplication::Run(bool login_launch) {
  void GuiApplication::InitializeLogger() { InitLogger(exec_log_path_); }
  
@@ -369,6 +378,24 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f866875ee0864a2c7c9f6f29ecd9c0e0
    main->on_cancel_update([this] {
  #if CROSSDESK_HAS_UPDATER
      if (updater_ && updater_->busy()) updater_->Cancel();
+@@ -2725,7 +2802,7 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
+   main->on_open_manual_download([this] {
+     const auto& latest = update_checker_->latest();
+     OpenUrl(latest && !latest->download_url.empty() ? latest->download_url
+-                                                   : "https://crossdesk.cn");
++                                                   : "https://github.com/eigenweltWu/patch-Crossdesk/releases");
+   });
+   main->on_open_download([this, main] {
+ #if CROSSDESK_HAS_UPDATER
+@@ -3835,7 +3912,7 @@ void GuiApplication::PollUpdateCheck() {
+     return;
+   }
+   const auto& info = *update_checker_->latest();
+-  latest_version_ = "v" + info.version;
++  latest_version_ = "SP " + info.version;
+   release_name_ = info.release_name;
+   release_notes_ = info.release_notes;
+   release_date_ = info.release_date;
 @@ -4447,6 +4524,7 @@ void GuiApplication::SyncMainWindow() {
    ui_->main->set_local_id(UiText(FormatPeerId(client_id_)));
    ui_->main->set_local_password(password_saved_);
@@ -1681,6 +1708,549 @@ index 403df1905b3e614d621ae4137a6104bc49960228..345e47ce4226d77a941158f5683f759a
    if (lan_bootstrap_) snapshot["lan_bootstrap"] = true;
    const auto contents = snapshot.dump();
    Require(contents.size() <= 256 * 1024, "Shared identity is too large");
+diff --git a/apps/desktop/src/updater/main.cpp b/apps/desktop/src/updater/main.cpp
+index bf7febdbe60f75785110c5fc627b267d42c99796..6ea0e3a1ae9ebcbcdba1816523051b9d06bb5a0d 100644
+--- a/apps/desktop/src/updater/main.cpp
++++ b/apps/desktop/src/updater/main.cpp
+@@ -25,8 +25,8 @@ Request ReadRequest(const fs::path& job) {
+   const auto request = nlohmann::json::parse(ReadText(job / "request.json"));
+   const auto application = fs::u8path(request.at("application").get<std::string>());
+   if (!SupportedInstallation(application)) throw std::runtime_error("Invalid installation destination");
+-  const auto artifact = VerifyEnvelope(request.at("envelope").get<std::string>(), PublicKey(),
+-                                       PlatformKey(application), BuildVersion());
++  const auto artifact = VerifyEnvelope(request.at("envelope").get<std::string>(), SpPublicKey(),
++                                       PlatformKey(application), SpVersion());
+   return {application, artifact,
+           request.value("restart_arguments", std::vector<std::string>{})};
+ }
+diff --git a/apps/desktop/src/updater/update_controller.cpp b/apps/desktop/src/updater/update_controller.cpp
+index 124d3ca2cdb4f94c65a905fe391df67d63009d45..0011afd41c7216e25456c5b5f0f8fe21cbea6462 100644
+--- a/apps/desktop/src/updater/update_controller.cpp
++++ b/apps/desktop/src/updater/update_controller.cpp
+@@ -33,9 +33,9 @@ void Controller::ConfirmStartup() {
+     const auto result = nlohmann::json::parse(ReadText(previous / "result.json"));
+     if (!result.value("success", false)) return;
+     const auto request = nlohmann::json::parse(ReadText(previous / "request.json"));
+-    const auto artifact = VerifyEnvelope(request.at("envelope").get<std::string>(), PublicKey(),
++    const auto artifact = VerifyEnvelope(request.at("envelope").get<std::string>(), SpPublicKey(),
+                                          PlatformKey(ExecutablePath()), "0.0.0");
+-    auto built = BuildVersion();
++    auto built = SpVersion();
+     if (!built.empty() && built[0] == 'v') built.erase(0, 1);
+     if (artifact.version == built) {
+       WriteText(previous / "started", "started\n");
+@@ -62,7 +62,7 @@ bool Controller::Available(const std::string& envelope) const {
+   try {
+     const auto application = ExecutablePath();
+     if (!SupportedInstallation(application)) return false;
+-    VerifyEnvelope(envelope, PublicKey(), PlatformKey(application), BuildVersion());
++    VerifyEnvelope(envelope, SpPublicKey(), PlatformKey(application), SpVersion());
+     available_ = true;
+     return available_;
+   } catch (const std::exception&) { return false; }
+@@ -77,7 +77,7 @@ void Controller::Start(const std::string& envelope) {
+     pending_ = std::async(std::launch::async, [this, envelope] {
+       const auto application = ExecutablePath();
+       if (!SupportedInstallation(application)) throw std::runtime_error("Unsupported installation");
+-      const auto artifact = VerifyEnvelope(envelope, PublicKey(), PlatformKey(application), BuildVersion());
++      const auto artifact = VerifyEnvelope(envelope, SpPublicKey(), PlatformKey(application), SpVersion());
+       const auto job = PrivateDirectory();
+       try {
+         WriteText(job / "request.json", nlohmann::json{
+diff --git a/apps/desktop/src/updater/update_core.cpp b/apps/desktop/src/updater/update_core.cpp
+index de17f0a26d2aae2f0c5d91d5016639782dcace75..4501500f04e16de110bf3e55de5302816b6c6fdd 100644
+--- a/apps/desktop/src/updater/update_core.cpp
++++ b/apps/desktop/src/updater/update_core.cpp
+@@ -6,11 +6,15 @@
+ #include <openssl/evp.h>
+ #include <openssl/rand.h>
+ 
++#include "config_center/custom_patch_version.h"
++#include "config_center/sp_release_trust.h"
++
+ #include <array>
+ #include <chrono>
+ #include <fstream>
+ #include <memory>
+ #include <stdexcept>
++#include <string_view>
+ #include <vector>
+ 
+ #ifndef CROSSDESK_UPDATE_PUBLIC_KEY
+@@ -24,6 +28,7 @@ namespace crossdesk::updater {
+ namespace {
+ constexpr std::uint64_t kMaxPackageSize = 2ULL * 1024 * 1024 * 1024;
+ constexpr const char* kDownloadOrigin = "https://downloads.crossdesk.cn";
++constexpr const char* kSpDownloadOrigin = "https://github.com/eigenweltWu/patch-Crossdesk/releases/download";
+ 
+ std::string Hex(const unsigned char* data, std::size_t length) {
+   constexpr char digits[] = "0123456789abcdef";
+@@ -67,10 +72,53 @@ std::string ExpectedFilename(const std::string& platform, const std::string& ver
+   }
+   throw std::runtime_error("Unsupported update platform");
+ }
++
++std::string SpExpectedFilename(const std::string& platform, const std::string& version) {
++  if (version.empty() || version.find_first_not_of("0123456789.-") != std::string::npos)
++    throw std::runtime_error("Invalid release filename version");
++  if (platform != "windows-x64" && platform != "windows-x86" &&
++      platform != "macos-x64" && platform != "macos-arm64" &&
++      platform != "linux-amd64" && platform != "linux-arm64" &&
++      platform != "linux-amd64-virtual-desktop-xfce" &&
++      platform != "linux-arm64-virtual-desktop-xfce")
++    throw std::runtime_error("Unsupported update platform");
++  std::string suffix = platform.rfind("windows-", 0) == 0 ? ".exe" :
++                       platform.rfind("macos-", 0) == 0 ? ".pkg" : ".deb";
++  return "crossdesk-sp-" + platform + "-" + version + suffix;
++}
++
++bool AllowedGithubHost(const std::string& host) {
++  return host == "github.com" || host == "release-assets.githubusercontent.com" ||
++         host == "objects.githubusercontent.com";
++}
++
++bool ParseGithubUrl(const std::string& url, std::string& origin, std::string& path) {
++  constexpr std::string_view scheme = "https://";
++  if (url.rfind(scheme, 0) != 0) return false;
++  const auto slash = url.find('/', scheme.size());
++  const auto host = url.substr(scheme.size(), slash == std::string::npos ? slash : slash - scheme.size());
++  if (!AllowedGithubHost(host) || slash == std::string::npos) return false;
++  origin = std::string(scheme) + host;
++  path = url.substr(slash);
++  return true;
++}
++
++void ConfigurePublicTls(httplib::Client& client) {
++#if defined(__linux__)
++  for (const char* bundle : {"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt"}) {
++    if (fs::exists(bundle)) { client.set_ca_cert_path(bundle); break; }
++  }
++#else
++  (void)client;
++#endif
++}
++
+ }  // namespace
+ 
+ std::string PublicKey() { return CROSSDESK_UPDATE_PUBLIC_KEY; }
++std::string SpPublicKey() { return sp_release::kPublicKey; }
+ std::string BuildVersion() { return CROSSDESK_VERSION; }
++std::string SpVersion() { return CROSSDESK_SP_VERSION; }
+ std::string PathUtf8(const fs::path& path) { return path.u8string(); }
+ 
+ Artifact VerifyEnvelope(const std::string& envelope, const std::string& public_key,
+@@ -91,6 +139,8 @@ Artifact VerifyEnvelope(const std::string& envelope, const std::string& public_k
+   const auto value = nlohmann::json::parse(payload);
+   if (value.at("schema") != 1) throw std::runtime_error("Unsupported update schema");
+   Artifact artifact;
++  artifact.channel = value.value("channel", std::string{});
++  const bool sp_key = public_key == SpPublicKey();
+   artifact.platform = value.at("platform").get<std::string>();
+   artifact.version = value.at("version").get<std::string>();
+   artifact.filename = value.at("filename").get<std::string>();
+@@ -102,9 +152,17 @@ Artifact VerifyEnvelope(const std::string& envelope, const std::string& public_k
+       !IsValidAppVersion(current_version) || !IsValidAppVersion(artifact.version) ||
+       !IsNewerVersion(current_version, artifact.version))
+     throw std::runtime_error("Update platform/version does not match this installation");
++  const bool sp = artifact.channel == "crossdesk-sp";
++  if (sp_key && !sp) throw std::runtime_error("Missing update channel");
++  if (!sp && !artifact.channel.empty()) throw std::runtime_error("Unsupported update channel");
++  const auto filename = sp ? SpExpectedFilename(platform, artifact.version)
++                           : ExpectedFilename(platform, artifact.version);
++  const auto origin = sp ? kSpDownloadOrigin : kDownloadOrigin;
++  const auto expected_url = sp ? std::string(origin) + "/sp-" + artifact.version + "/" +
++                                       artifact.filename
++                               : std::string(origin) + "/" + artifact.filename;
+   if (!artifact.size || artifact.size > kMaxPackageSize ||
+-      artifact.filename != ExpectedFilename(platform, artifact.version) ||
+-      artifact.url != std::string(kDownloadOrigin) + "/" + artifact.filename)
++      artifact.filename != filename || artifact.url != expected_url)
+     throw std::runtime_error("Invalid update package metadata");
+   Unhex(artifact.sha256, 32);
+   return artifact;
+@@ -147,14 +205,21 @@ std::string PlatformKey(const fs::path& executable, bool portable) {
+ 
+ std::string DownloadUrl(const std::string& manifest, const std::string& platform,
+                         const std::string& version) {
++  bool sp_manifest = false;
+   try {
+-    const auto download = nlohmann::json::parse(manifest).at("downloads").at(platform);
++    const auto root = nlohmann::json::parse(manifest);
++    sp_manifest = root.contains("version") && !root.contains("latest_version");
++    const auto download = root.at("downloads").at(platform);
++    if (sp_manifest) {
++      const auto artifact = VerifyEnvelope(download.at("update").dump(), SpPublicKey(), platform, "0.0.0");
++      return artifact.version == version && root.at("version") == version ? artifact.url : "";
++    }
+     const auto filename = ExpectedFilename(platform, version);
+     const auto url = std::string(kDownloadOrigin) + "/" + filename;
+     if (download.at("version") == version && download.at("filename") == filename &&
+         download.at("url") == url) return url;
+   } catch (const std::exception&) {}
+-  return "https://crossdesk.cn";
++  return sp_manifest ? "" : "https://crossdesk.cn";
+ }
+ 
+ std::string SignedDownload(const std::string& manifest, const std::string& platform) {
+@@ -193,33 +258,49 @@ void VerifyPackage(const fs::path& file, const Artifact& artifact) {
+ 
+ void DownloadPackage(const Artifact& artifact, const fs::path& destination,
+                      std::atomic<int>& progress, const std::atomic<bool>& cancel) {
+-  httplib::Client client(kDownloadOrigin);
+-  client.set_connection_timeout(10);
+-  client.set_read_timeout(30);
+-  client.set_write_timeout(10);
+-  client.set_max_timeout(std::chrono::minutes(30));
+-  client.set_follow_location(false);
+-#if defined(__linux__)
+-  for (const char* bundle : {"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt"}) {
+-    if (fs::exists(bundle)) { client.set_ca_cert_path(bundle); break; }
+-  }
+-#endif
+   std::ofstream file(destination, std::ios::binary | std::ios::trunc);
+   if (!file) throw std::runtime_error("Cannot create update download");
+   std::uint64_t received = 0;
+-  const auto response = client.Get(("/" + artifact.filename).c_str(),
+-      [&](const httplib::Response& headers) {
+-        return headers.status == 200 && !cancel.load();
+-      },
+-      [&](const char* data, std::size_t length) {
+-        if (cancel.load() || length > artifact.size - received) return false;
+-        file.write(data, static_cast<std::streamsize>(length));
+-        received += length;
+-        progress.store(static_cast<int>(received * 100 / artifact.size));
+-        return static_cast<bool>(file);
+-      });
++  std::string url = artifact.url;
++  bool downloaded = false;
++  for (int redirect = 0; redirect <= 5; ++redirect) {
++    std::string origin, path;
++    if (!ParseGithubUrl(url, origin, path)) throw std::runtime_error("Untrusted GitHub download URL");
++    httplib::Client client(origin);
++    client.set_connection_timeout(10);
++    client.set_read_timeout(30);
++    client.set_write_timeout(10);
++    client.set_max_timeout(std::chrono::minutes(30));
++    client.set_follow_location(false);
++    ConfigurePublicTls(client);
++    int response_status = 0;
++    auto response = client.Get(path.c_str(),
++        [&](const httplib::Response& headers) {
++          response_status = headers.status;
++          return (headers.status == 200 || (headers.status >= 300 && headers.status < 400)) &&
++                 !cancel.load();
++        },
++        [&](const char* data, std::size_t length) {
++          if (response_status != 200) return !cancel.load();
++          if (cancel.load() || length > artifact.size - received) return false;
++          file.write(data, static_cast<std::streamsize>(length));
++          received += length;
++          progress.store(static_cast<int>(received * 100 / artifact.size));
++          return static_cast<bool>(file);
++        });
++    if (!response) break;
++    if (response_status == 200) { downloaded = true; break; }
++    if (response_status < 300 || response_status >= 400)
++      throw std::runtime_error("Update download failed");
++    const auto location = response->get_header_value("Location");
++    if (location.empty()) throw std::runtime_error("GitHub redirect missing location");
++    if (location.rfind("/", 0) == 0 && location.rfind("//", 0) != 0)
++      url = origin + location;
++    else
++      url = location;
++  }
+   file.close();
+-  if (!response || response->status != 200 || !file || received != artifact.size || cancel.load())
++  if (!downloaded || !file || received != artifact.size || cancel.load())
+     throw std::runtime_error(cancel.load() ? "Update cancelled" : "Update download failed");
+   VerifyPackage(destination, artifact);
+ }
+diff --git a/apps/desktop/src/updater/update_core.h b/apps/desktop/src/updater/update_core.h
+index 97ef17886f4e07f9a1cd6e27f9c5b8d7bed23d3a..2fc7657bf7ff72b637c83fa2e52f86c540f45b43 100644
+--- a/apps/desktop/src/updater/update_core.h
++++ b/apps/desktop/src/updater/update_core.h
+@@ -17,6 +17,7 @@ namespace crossdesk::updater {
+ namespace fs = std::filesystem;
+ 
+ struct Artifact {
++  std::string channel;
+   std::string platform;
+   std::string version;
+   std::string filename;
+@@ -31,7 +32,9 @@ Artifact VerifyEnvelope(const std::string& envelope, const std::string& public_k
+                         const std::string& platform,
+                         const std::string& current_version);
+ std::string PublicKey();
++std::string SpPublicKey();
+ std::string BuildVersion();
++std::string SpVersion();
+ std::string PlatformKey(const fs::path& executable, bool portable = false);
+ std::string DownloadUrl(const std::string& manifest, const std::string& platform,
+                         const std::string& version);
+diff --git a/apps/desktop/src/version_checker/version_checker.cpp b/apps/desktop/src/version_checker/version_checker.cpp
+index 7ee34919158171ffc2972405cc52edcf4423d431..bb63a8ee3c3596f53667b9a1d15ad939ea21f1ae 100644
+--- a/apps/desktop/src/version_checker/version_checker.cpp
++++ b/apps/desktop/src/version_checker/version_checker.cpp
+@@ -10,7 +10,8 @@
+ #include <nlohmann/json.hpp>
+ 
+ #include "rd_log.h"
+-#include "linux_update_download.h"
++#include "config_center/custom_patch_version.h"
++#include "config_center/sp_release_trust.h"
+ #ifndef __OHOS__
+ #include "updater/update_core.h"
+ #include "updater/update_platform.h"
+@@ -19,6 +20,7 @@
+ #include <chrono>
+ #include <cstdlib>
+ #include <filesystem>
++#include <stdexcept>
+ #include <string>
+ #include <utility>
+ #include <vector>
+@@ -38,148 +40,110 @@ void LogHttpError(const httplib::Result& result) {
+ #endif
+ }
+ 
+-#if defined(CPPHTTPLIB_OPENSSL_SUPPORT) && defined(__linux__)
+-bool PathExists(const std::string& path) {
+-  if (path.empty()) {
+-    return false;
+-  }
+-
+-  std::error_code ec;
+-  return std::filesystem::exists(path, ec);
++bool AllowedGithubHost(const std::string& host) {
++  return host == "github.com" || host == "release-assets.githubusercontent.com" ||
++         host == "objects.githubusercontent.com";
+ }
+ 
+-std::string GetEnvPathIfExists(const char* key) {
+-  const char* value = std::getenv(key);
+-  if (!value) {
+-    return "";
+-  }
+-
+-  const std::string path = value;
+-  return PathExists(path) ? path : "";
++bool ParseGithubUrl(const std::string& url, std::string& origin, std::string& path) {
++  constexpr std::string_view scheme = "https://";
++  if (url.rfind(scheme, 0) != 0) return false;
++  const auto slash = url.find('/', scheme.size());
++  const auto host = url.substr(scheme.size(), slash == std::string::npos ? slash : slash - scheme.size());
++  if (!AllowedGithubHost(host) || slash == std::string::npos) return false;
++  origin = std::string(scheme) + host;
++  path = url.substr(slash);
++  return true;
+ }
+ 
+-std::string FindFirstExistingPath(
+-    const std::vector<std::string>& candidates) {
+-  for (const auto& candidate : candidates) {
+-    if (PathExists(candidate)) {
+-      return candidate;
+-    }
++void ConfigurePublicTls(httplib::Client& client) {
++#if defined(__linux__)
++  for (const char* bundle : {"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt"}) {
++    if (std::filesystem::exists(bundle)) { client.set_ca_cert_path(bundle); break; }
+   }
+-  return "";
++#else
++  (void)client;
++#endif
+ }
+ 
+-void ConfigureLinuxCaCerts(httplib::Client* cli) {
+-  const std::string ca_file = [&]() {
+-    const std::string env_path = GetEnvPathIfExists("SSL_CERT_FILE");
+-    if (!env_path.empty()) {
+-      return env_path;
+-    }
+-
+-    return FindFirstExistingPath({
+-        "/etc/ssl/certs/ca-certificates.crt",
+-        "/etc/pki/tls/certs/ca-bundle.crt",
+-        "/etc/ssl/cert.pem",
+-        "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
++struct GithubResponse { int status = 0; std::string body; httplib::Error error = httplib::Error::Success; };
++
++GithubResponse FetchGithub(std::string url) {
++  for (int redirect = 0; redirect <= 5; ++redirect) {
++    std::string origin, path;
++    if (!ParseGithubUrl(url, origin, path)) throw std::runtime_error("Untrusted GitHub redirect");
++    httplib::Client client(origin);
++    client.set_connection_timeout(5);
++    client.set_read_timeout(5);
++    client.set_write_timeout(5);
++    client.set_max_timeout(std::chrono::seconds(15));
++    client.set_follow_location(false);
++    ConfigurePublicTls(client);
++    int status = 0;
++    std::string body;
++    auto result = client.Get(path.c_str(), [&](const httplib::Response& headers) {
++      status = headers.status;
++      return true;
++    }, [&](const char* data, std::size_t length) {
++      if (status != 200) return true;
++      if (length > 1024 * 1024 - body.size()) return false;
++      body.append(data, length);
++      return true;
+     });
+-  }();
+-
+-  const std::string ca_dir = [&]() {
+-    const std::string env_path = GetEnvPathIfExists("SSL_CERT_DIR");
+-    if (!env_path.empty()) {
+-      return env_path;
++    if (!result) return {0, {}, result.error()};
++    if (status >= 300 && status < 400) {
++      const auto location = result->get_header_value("Location");
++      if (location.empty()) throw std::runtime_error("GitHub redirect missing location");
++      if (location.rfind("/", 0) == 0 && location.rfind("//", 0) != 0)
++        url = origin + location;
++      else
++        url = location;
++      continue;
+     }
+-
+-    return FindFirstExistingPath({
+-        "/etc/ssl/certs",
+-        "/etc/pki/tls/certs",
+-        "/etc/openssl/certs",
+-    });
+-  }();
+-
+-  if (ca_file.empty() && ca_dir.empty()) {
+-    LOG_WARN("No Linux CA bundle found for version.json request; relying on OpenSSL defaults");
+-    return;
++    return {status, std::move(body), httplib::Error::Success};
+   }
+-
+-  cli->set_ca_cert_path(ca_file, ca_dir);
+-  LOG_DEBUG("Configured version.json TLS CA bundle: file={}, dir={}",
+-            ca_file.empty() ? "<none>" : ca_file,
+-            ca_dir.empty() ? "<none>" : ca_dir);
++  throw std::runtime_error("Too many GitHub redirects");
+ }
+-#endif
+ 
+ }  // namespace
+ 
+ UpdateCheckResult CheckUpdate() {
+-  httplib::Client cli(std::string("https://") + kUpdateServerHost);
+-
+-  cli.set_connection_timeout(5);
+-  cli.set_read_timeout(5);
+-  cli.set_write_timeout(5);
+-  cli.set_max_timeout(std::chrono::seconds(15));
+-  cli.set_follow_location(true);
+-
+-#if defined(CPPHTTPLIB_OPENSSL_SUPPORT) && defined(__linux__)
+-  ConfigureLinuxCaCerts(&cli);
+-#endif
+-
+-  auto res = cli.Get("/version.json");
+-  if (res) {
+-    if (res->status == 200) {
++  try {
++    const auto fetched = FetchGithub("https://github.com/eigenweltWu/patch-Crossdesk/releases/latest/download/version.json");
++    if (fetched.status == 200) {
+       try {
+-        const auto manifest = nlohmann::json::parse(res->body);
+-        auto info = ParseVersionInfo(manifest);
+-        if (info) {
+-#if defined(__OHOS__)
+-          // A Linux package cannot be installed by Harmony's package manager.
+-          // Until the manifest has a Harmony artifact, use the release website.
+-          info->download_url = "https://crossdesk.cn";
+-#elif defined(__linux__)
+-          std::string architecture;
+-#if defined(__x86_64__)
+-          architecture = "amd64";
+-#elif defined(__aarch64__)
+-          architecture = "arm64";
+-#endif
+-          std::error_code error;
+-          const auto executable = std::filesystem::read_symlink("/proc/self/exe", error);
+-          info->download_url = LinuxUpdateDownloadUrl(
+-              manifest, *info, architecture,
+-              error ? std::filesystem::path{} : executable.parent_path());
+-#endif
+-#ifndef __OHOS__
+-          const auto platform = updater::PlatformKey(updater::ExecutablePath(),
+-#if CROSSDESK_PORTABLE
+-                                                     true
+-#else
+-                                                     false
+-#endif
+-          );
+-#if !defined(__linux__)
+-          info->download_url = updater::DownloadUrl(manifest.dump(), platform, info->version);
+-#endif
+-#if !CROSSDESK_PORTABLE
+-          if (updater::DownloadUrl(manifest.dump(), platform, info->version) != "https://crossdesk.cn")
+-            info->update_envelope = updater::SignedDownload(manifest.dump(), platform);
+-#endif
+-#endif
+-          LOG_INFO("Fetched version.json: latest_version={}, releaseDate={}, patch={}",
+-                   info->version, info->release_date, info->patch);
+-          return std::move(*info);
++        const auto manifest = nlohmann::json::parse(fetched.body);
++        if (!manifest.at("downloads").is_object())
++          throw std::runtime_error("Invalid SP platform list");
++        VersionInfo info{};
++        info.version = CROSSDESK_SP_VERSION;
++        info.patch = -1;
++#if !defined(__OHOS__) && !CROSSDESK_PORTABLE
++        const auto platform = updater::PlatformKey(updater::ExecutablePath());
++        if (manifest.at("downloads").contains(platform)) {
++          const auto envelope = manifest.at("downloads").at(platform).at("update").dump();
++          const auto artifact = updater::VerifyEnvelope(envelope, updater::SpPublicKey(), platform, "0.0.0");
++          if (artifact.version != manifest.at("version"))
++            throw std::runtime_error("SP artifact version does not match manifest");
++          info.version = artifact.version;
++          info.update_envelope = envelope;
++          info.download_url = artifact.url;
+         }
+-        LOG_WARN("version.json does not contain a valid version");
++#endif
++        LOG_INFO("Checked SP update feed: installed={}, latest={}", CROSSDESK_SP_VERSION, info.version);
++        return info;
+       } catch (const std::exception& e) {
+         LOG_WARN("Failed to parse version.json: {}", e.what());
+       }
+     } else {
+-      LOG_WARN("Failed to fetch version.json: HTTP status={}", res->status);
++      LOG_WARN("Failed to fetch GitHub version.json: HTTP status={}", fetched.status);
+     }
+-  } else {
+-    LogHttpError(res);
+-    if (res.error() == httplib::Error::SSLServerVerification ||
+-        res.error() == httplib::Error::SSLServerHostnameVerification) {
++    if (fetched.error == httplib::Error::SSLServerVerification ||
++        fetched.error == httplib::Error::SSLServerHostnameVerification) {
+       return UpdateCheckError::CertificateVerification;
+     }
++  } catch (const std::exception& e) {
++    LOG_WARN("Failed to fetch GitHub version.json: {}", e.what());
+   }
+   return UpdateCheckError::Failed;
+ }
+diff --git a/apps/desktop/src/version_checker/version_checker.h b/apps/desktop/src/version_checker/version_checker.h
+index b318558ce538c5fe97eed8e549263c5cbee130b5..04f4eff39f809ddfa71071910f31dc5a28928833 100644
+--- a/apps/desktop/src/version_checker/version_checker.h
++++ b/apps/desktop/src/version_checker/version_checker.h
+@@ -13,7 +13,7 @@
+ 
+ namespace crossdesk {
+ 
+-inline constexpr char kUpdateServerHost[] = "version.crossdesk.cn";
++inline constexpr char kUpdateServerHost[] = "github.com";
+ enum class UpdateCheckError { Failed, CertificateVerification };
+ using UpdateCheckResult = std::variant<UpdateCheckError, VersionInfo>;
+ 
 diff --git a/apps/desktop/tests/slint_ui_smoke_test.cpp b/apps/desktop/tests/slint_ui_smoke_test.cpp
 index 3b39e47f27a00641849cb66799cb0592a8a646a5..93ae98dc4b1cd569e5a830cdf344ad80210773fb 100644
 --- a/apps/desktop/tests/slint_ui_smoke_test.cpp
@@ -1732,7 +2302,7 @@ index 3b39e47f27a00641849cb66799cb0592a8a646a5..93ae98dc4b1cd569e5a830cdf344ad80
               options.page == "about-failed" || options.page == "about-update") {
      window->set_current_version("v1.3.5-1-20260924");
 diff --git a/apps/desktop/xmake/targets.lua b/apps/desktop/xmake/targets.lua
-index 25863bad309fc02ce6a9ae2cb11e3d2fff4d5230..73d418ae654156330822ecac2a5a3929532c374f 100644
+index 25863bad309fc02ce6a9ae2cb11e3d2fff4d5230..0ecca9f1ea90501f145f83d3c21712d008aabde8 100644
 --- a/apps/desktop/xmake/targets.lua
 +++ b/apps/desktop/xmake/targets.lua
 @@ -101,13 +101,23 @@ function setup_targets()
@@ -1761,7 +2331,7 @@ index 25863bad309fc02ce6a9ae2cb11e3d2fff4d5230..73d418ae654156330822ecac2a5a3929
          add_deps("private_file")
          if is_os("windows") then
              add_files("apps/desktop/src/platform/windows/system_info.cpp",
-@@ -221,6 +231,48 @@ function setup_targets()
+@@ -221,6 +231,56 @@ function setup_targets()
          set_default(false)
          add_files("apps/desktop/tests/connection_status_protocol_test.cpp")
  
@@ -1807,10 +2377,18 @@ index 25863bad309fc02ce6a9ae2cb11e3d2fff4d5230..73d418ae654156330822ecac2a5a3929
 +            add_syslinks("dl")
 +        end
 +
++    target("sp_update_chain_test")
++        set_kind("binary")
++        set_default(false)
++        add_packages("cpp-httplib", "nlohmann_json", "openssl3")
++        add_deps("updater_core", "version_checker")
++        add_includedirs("apps/desktop/src")
++        add_files("apps/desktop/tests/sp_update_chain_test.cpp")
++
      target("video_callback_lifetime_test")
          set_kind("binary")
          set_default(false)
-@@ -553,14 +605,17 @@ function setup_targets()
+@@ -553,14 +613,17 @@ function setup_targets()
      if is_os("windows") then
          target("windows_unattended_config")
              set_kind("object")
@@ -1831,7 +2409,7 @@ index 25863bad309fc02ce6a9ae2cb11e3d2fff4d5230..73d418ae654156330822ecac2a5a3929
  
          target("windows_unattended_security_test")
              set_kind("binary")
-@@ -594,7 +649,7 @@ function setup_targets()
+@@ -594,7 +657,7 @@ function setup_targets()
  
      target("config_center")
          set_kind("object")
@@ -1840,7 +2418,7 @@ index 25863bad309fc02ce6a9ae2cb11e3d2fff4d5230..73d418ae654156330822ecac2a5a3929
          add_deps("rd_log", "autostart")
          if is_os("linux") then
              add_deps("linux_runtime_daemon")
-@@ -608,6 +663,21 @@ function setup_targets()
+@@ -608,6 +671,21 @@ function setup_targets()
              "deps/submodules/minirtc/src/api",
              {public = true})
  

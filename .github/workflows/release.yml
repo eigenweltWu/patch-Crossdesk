@@ -1,0 +1,241 @@
+name: CrossDesk SP release packages
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "sp-*"
+
+concurrency:
+  group: crossdesk-sp-release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  UPSTREAM_REPOSITORY: https://github.com/kunkundi/crossdesk.git
+  XMAKE_VERSION: 3.1.1
+  UPSTREAM_VERSION: 1.7.9
+
+jobs:
+  prepare-source:
+    name: Resolve pinned source
+    runs-on: ubuntu-24.04
+    outputs:
+      upstream_commit: ${{ steps.manifest.outputs.upstream_commit }}
+      minirtc_commit: ${{ steps.manifest.outputs.minirtc_commit }}
+      sp_version: ${{ steps.manifest.outputs.sp_version }}
+      package_version: ${{ steps.manifest.outputs.package_version }}
+    steps:
+      - uses: actions/checkout@v5
+      - id: manifest
+        shell: bash
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          import os
+          from pathlib import Path
+          manifest = json.loads(Path("sp-version.json").read_text())
+          print(f"upstream_commit={manifest['upstream_commit']}")
+          print(f"minirtc_commit={manifest['minirtc_commit']}")
+          print(f"sp_version={manifest['sp_version']}")
+          major, minor, patch = (int(part) for part in manifest["sp_version"].split("."))
+          if os.environ.get("GITHUB_REF_TYPE") == "tag" and os.environ.get("GITHUB_REF_NAME") != f"sp-{manifest['sp_version']}":
+              raise SystemExit("SP tag must match sp-version.json, for example sp-1.0.4")
+          # Windows PE/NSIS metadata has four unsigned 16-bit components.
+          # Fixed-width base-100 encoding preserves 1.0.10 < 1.1.0 and
+          # rejects 1.0.100 instead of colliding with 1.1.0.
+          if max(major, minor, patch) > 99 or major * 10000 + minor * 100 + patch > 65535:
+              raise SystemExit("SP version components must be 00..99 for native package metadata")
+          package_number = major * 10000 + minor * 100 + patch
+          print(f"package_version=1.7.9.{package_number}")
+          PY
+
+  build-linux:
+    name: Linux amd64
+    needs: prepare-source
+    runs-on: ubuntu-24.04
+    env:
+      PACKAGE_VERSION: ${{ needs.prepare-source.outputs.package_version }}
+      SP_VERSION: ${{ needs.prepare-source.outputs.sp_version }}
+      XMAKE_GLOBALDIR: /data
+    container:
+      image: crossdesk/ubuntu20.04:buildenv-cuda12.6.3-gcc10-cmake3.31.6-pipewire0.3.48-xmake3.0.9-rust1.92.0
+      options: --user root
+    steps:
+      - uses: actions/checkout@v5
+      - name: Checkout pinned upstream and MiniRTC
+        shell: bash
+        env:
+          UPSTREAM_COMMIT: ${{ needs.prepare-source.outputs.upstream_commit }}
+          MINIRTC_COMMIT: ${{ needs.prepare-source.outputs.minirtc_commit }}
+        run: |
+          git clone "$UPSTREAM_REPOSITORY" crossdesk
+          git -C crossdesk checkout --detach "$UPSTREAM_COMMIT"
+          git -C crossdesk submodule update --init --recursive
+          test "$(git -C crossdesk rev-parse HEAD)" = "$UPSTREAM_COMMIT"
+          test "$(git -C crossdesk -C deps/submodules/minirtc rev-parse HEAD)" = "$MINIRTC_COMMIT"
+          python3 apply_patch.py crossdesk
+      - name: Ensure minimum Xmake version
+        uses: ./crossdesk/.github/actions/ensure-xmake
+        with:
+          minimum-version: ${{ env.XMAKE_VERSION }}
+          cache-key: ubuntu20.04-gcc10
+      - name: Ensure Linux desktop build dependencies
+        shell: bash
+        run: |
+          desktop_modules=(dbus-1 'libsystemd >= 245' fribidi libdrm fuse fuse3 wayland-client xkbcommon atspi-2)
+          if ! pkg-config --exists "${desktop_modules[@]}"; then
+            apt-get update
+            apt-get install -y --no-install-recommends \
+              libdbus-1-dev libsystemd-dev libfribidi-dev libdrm-dev libfuse-dev libfuse3-dev \
+              libwayland-dev libxkbcommon-dev libatspi2.0-dev
+            rm -rf /var/lib/apt/lists/*
+          fi
+          if [[ ! -f /opt/crossdesk-pipewire-sdk/include/pipewire-0.3/pipewire/pipewire.h ||
+                ! -f /opt/crossdesk-pipewire-sdk/include/spa-0.2/spa/param/video/format-utils.h ]]; then
+            install-crossdesk-pipewire-sdk
+          fi
+          pkg-config --exists "${desktop_modules[@]}"
+          test -f /opt/crossdesk-pipewire-sdk/include/pipewire-0.3/pipewire/pipewire.h
+          test -f /opt/crossdesk-pipewire-sdk/include/spa-0.2/spa/param/video/format-utils.h
+      - name: Build and package
+        shell: bash
+        run: |
+          cd crossdesk
+          xmake f -v --CROSSDESK_VERSION="$UPSTREAM_VERSION" --CROSSDESK_BUILD_CLI=false \
+            --USE_CUDA=false --USE_WAYLAND=true --cc=gcc-10 --cxx=g++-10 --root -y
+          xmake b -vy --root crossdesk
+          bash apps/desktop/scripts/linux/pkg_amd64.sh "$PACKAGE_VERSION"
+          test -s "crossdesk-linux-amd64-$PACKAGE_VERSION.deb"
+          apt-get update
+          apt-get install --simulate "${GITHUB_WORKSPACE}/crossdesk/crossdesk-linux-amd64-$PACKAGE_VERSION.deb"
+          mkdir -p "$RUNNER_TEMP/crossdesk-glibc"
+          dpkg-deb --extract "crossdesk-linux-amd64-$PACKAGE_VERSION.deb" "$RUNNER_TEMP/crossdesk-glibc"
+          verify-crossdesk-glibc-baseline "$RUNNER_TEMP/crossdesk-glibc" 2.31
+          mv "crossdesk-linux-amd64-$PACKAGE_VERSION.deb" "$GITHUB_WORKSPACE/crossdesk-sp-linux-amd64-$SP_VERSION.deb"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: crossdesk-sp-linux-amd64-${{ needs.prepare-source.outputs.sp_version }}
+          path: crossdesk-sp-linux-amd64-${{ needs.prepare-source.outputs.sp_version }}.deb
+          if-no-files-found: error
+
+  build-windows:
+    name: Windows x64
+    needs: prepare-source
+    runs-on: windows-2022
+    env:
+      PACKAGE_VERSION: ${{ needs.prepare-source.outputs.package_version }}
+      SP_VERSION: ${{ needs.prepare-source.outputs.sp_version }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: ${{ env.XMAKE_VERSION }}
+      - name: Checkout pinned upstream and MiniRTC
+        shell: pwsh
+        env:
+          UPSTREAM_COMMIT: ${{ needs.prepare-source.outputs.upstream_commit }}
+          MINIRTC_COMMIT: ${{ needs.prepare-source.outputs.minirtc_commit }}
+        run: |
+          git clone $env:UPSTREAM_REPOSITORY crossdesk
+          git -C crossdesk checkout --detach $env:UPSTREAM_COMMIT
+          git -C crossdesk submodule update --init --recursive
+          if ((git -C crossdesk rev-parse HEAD) -ne $env:UPSTREAM_COMMIT) { throw "upstream commit mismatch" }
+          if ((git -C crossdesk -C deps/submodules/minirtc rev-parse HEAD) -ne $env:MINIRTC_COMMIT) { throw "MiniRTC commit mismatch" }
+          python apply_patch.py crossdesk
+      - name: Prepare NSIS
+        shell: pwsh
+        run: |
+          $nsis = Get-Command makensis -ErrorAction SilentlyContinue
+          if (!$nsis) {
+            $dir = Join-Path ${env:ProgramFiles(x86)} NSIS
+            if (!(Test-Path (Join-Path $dir makensis.exe))) {
+              choco install nsis --yes --no-progress
+              if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            }
+            $dir >> $env:GITHUB_PATH
+            $nsis = Get-Item (Join-Path $dir makensis.exe)
+          }
+          & $nsis /VERSION
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build and package
+        shell: pwsh
+        run: |
+          Set-Location crossdesk
+          xmake f -c -p windows -a x64 -m release --CROSSDESK_VERSION=$env:UPSTREAM_VERSION --CROSSDESK_PORTABLE=false --USE_CUDA=false -y
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          xmake b -vy crossdesk
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./apps/desktop/scripts/windows/pkg.ps1 -Arch x64 -Version $env:PACKAGE_VERSION
+          $source = "apps/desktop/scripts/windows/crossdesk-win-x64-$env:PACKAGE_VERSION.exe"
+          if (!(Test-Path $source)) { throw "missing Windows installer: $source" }
+          Move-Item $source "$env:GITHUB_WORKSPACE/crossdesk-sp-windows-x64-$env:SP_VERSION.exe"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: crossdesk-sp-windows-x64-${{ needs.prepare-source.outputs.sp_version }}
+          path: crossdesk-sp-windows-x64-${{ needs.prepare-source.outputs.sp_version }}.exe
+          if-no-files-found: error
+
+  build-macos:
+    name: macOS ${{ matrix.arch }}
+    needs: prepare-source
+    runs-on: ${{ matrix.runner }}
+    env:
+      PACKAGE_VERSION: ${{ needs.prepare-source.outputs.package_version }}
+      SP_VERSION: ${{ needs.prepare-source.outputs.sp_version }}
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+      EXPECTED_MACOS_SDK: "26.5"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            platform_key: macos-arm64
+            runner: macos-26
+            package_script: pkg_arm64.sh
+          - arch: x64
+            platform_key: macos-x64
+            runner: macos-26-intel
+            package_script: pkg_x64.sh
+    steps:
+      - uses: actions/checkout@v5
+      - uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: ${{ env.XMAKE_VERSION }}
+      - name: Select Xcode 26.6 and verify SDK
+        shell: bash
+        run: |
+          sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer
+          xcodebuild -version
+          sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          test "$sdk" = "$EXPECTED_MACOS_SDK"
+      - name: Checkout pinned upstream and MiniRTC
+        shell: bash
+        env:
+          UPSTREAM_COMMIT: ${{ needs.prepare-source.outputs.upstream_commit }}
+          MINIRTC_COMMIT: ${{ needs.prepare-source.outputs.minirtc_commit }}
+        run: |
+          git clone "$UPSTREAM_REPOSITORY" crossdesk
+          git -C crossdesk checkout --detach "$UPSTREAM_COMMIT"
+          git -C crossdesk submodule update --init --recursive
+          test "$(git -C crossdesk rev-parse HEAD)" = "$UPSTREAM_COMMIT"
+          test "$(git -C crossdesk -C deps/submodules/minirtc rev-parse HEAD)" = "$MINIRTC_COMMIT"
+          python3 apply_patch.py crossdesk
+      - name: Build and package
+        shell: bash
+        run: |
+          cd crossdesk
+          xmake f -c -p macosx -a "${{ matrix.arch == 'x64' && 'x86_64' || 'arm64' }}" -m release \
+            --target_minver="$MACOSX_DEPLOYMENT_TARGET" --CROSSDESK_VERSION="$UPSTREAM_VERSION" --USE_CUDA=false -y
+          xmake b -vy crossdesk
+          bash "apps/desktop/scripts/macos/${{ matrix.package_script }}" "$PACKAGE_VERSION"
+          source="crossdesk-macos-${{ matrix.arch }}-$PACKAGE_VERSION.pkg"
+          test -s "$source"
+          mv "$source" "$GITHUB_WORKSPACE/crossdesk-sp-${{ matrix.platform_key }}-$SP_VERSION.pkg"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: crossdesk-sp-${{ matrix.platform_key }}-${{ needs.prepare-source.outputs.sp_version }}
+          path: crossdesk-sp-${{ matrix.platform_key }}-${{ needs.prepare-source.outputs.sp_version }}.pkg
+          if-no-files-found: error

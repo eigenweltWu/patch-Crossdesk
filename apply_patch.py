@@ -19,6 +19,7 @@ FULL = BUNDLE / "crossdesk-multi-selfhosted-and-transfer-close.patch"
 HOOKS = BUNDLE / "hooks.patch"
 LEGACY = BUNDLE / "legacy/unversioned.patch"
 PREDECESSORS = (
+    BUNDLE / "legacy/sp-1.0.3.patch",
     BUNDLE / "legacy/sp-1.0.2.patch",
     BUNDLE / "legacy/sp-1.0.1.patch",
     BUNDLE / "legacy/sp-1.0.0.patch",
