@@ -4,6 +4,7 @@
 #include <cassert>
 #include <chrono>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -85,16 +86,19 @@ int main() {
         crossdesk::SelfHostedProfileStore::ValidationResult::Ok);
   CHECK(store.Profiles().size() == 1);
   const std::string first_id = store.Profiles().front().id;
-  CHECK(store.SetProfileCertificate(first_id, fixture.pem));
+  CHECK(store.SetProfileCertificate(first_id, fixture.pem, "C:/certs/primary.pem"));
   CHECK(store.Profiles().front().ca_certificate == fixture.pem);
+  CHECK(store.Profiles().front().ca_certificate_source == "C:/certs/primary.pem");
   CHECK(store.CertificateForEndpoint("EXAMPLE.COM/ws", 443) == fixture.pem);
 
   crossdesk::SelfHostedProfileStore reloaded(storage);
   CHECK(reloaded.Load());
   CHECK(reloaded.Profiles().size() == 1);
   CHECK(reloaded.Profiles().front().ca_certificate == fixture.pem);
-  CHECK(reloaded.SetProfileCertificate(first_id, fixture.der));
+  CHECK(reloaded.Profiles().front().ca_certificate_source == "C:/certs/primary.pem");
+  CHECK(reloaded.SetProfileCertificate(first_id, fixture.der, "C:/certs/reimported.crt"));
   CHECK(reloaded.Profiles().front().ca_certificate == fixture.pem);
+  CHECK(reloaded.Profiles().front().ca_certificate_source == "C:/certs/reimported.crt");
 
   const auto before_bad = reloaded.Profiles().front().ca_certificate;
   CHECK(!reloaded.SetProfileCertificate(first_id, std::string("bad-der")));
@@ -109,12 +113,15 @@ int main() {
         crossdesk::SelfHostedProfileStore::ValidationResult::Ok);
   CHECK(second_id != first_id);
   CHECK(reloaded.FindProfile(second_id)->ca_certificate == fixture.pem);
+  CHECK(reloaded.FindProfile(second_id)->ca_certificate_source == "C:/certs/reimported.crt");
   CHECK(reloaded.SetProfileCertificate(first_id, ""));
   CHECK(reloaded.FindProfile(first_id)->ca_certificate.empty());
+  CHECK(reloaded.FindProfile(first_id)->ca_certificate_source.empty());
   CHECK(reloaded.FindProfile(second_id)->ca_certificate.empty());
-  CHECK(reloaded.SetProfileCertificate(second_id, fixture.pem));
+  CHECK(reloaded.SetProfileCertificate(second_id, fixture.pem, "D:/certs/alias.pem"));
   CHECK(reloaded.FindProfile(first_id)->ca_certificate == fixture.pem);
   CHECK(reloaded.FindProfile(second_id)->ca_certificate == fixture.pem);
+  CHECK(reloaded.FindProfile(first_id)->ca_certificate_source == "D:/certs/alias.pem");
 
   CHECK(reloaded.UpsertProfile(first_id, "Moved", "example.com/Other", "444") ==
         crossdesk::SelfHostedProfileStore::ValidationResult::Ok);
@@ -123,9 +130,34 @@ int main() {
   CHECK(reloaded.UpsertProfile(first_id, "Moved again", "example.com/WS", "443") ==
         crossdesk::SelfHostedProfileStore::ValidationResult::Ok);
   CHECK(reloaded.FindProfile(first_id)->ca_certificate.empty());
+  CHECK(reloaded.FindProfile(first_id)->ca_certificate_source.empty());
   CHECK(reloaded.CertificateForEndpoint("example.com/WS", 443).empty());
   CHECK(reloaded.SetProfileCertificate(first_id, ""));
   CHECK(reloaded.FindProfile(second_id)->ca_certificate == fixture.pem);
+
+  // A legacy GUI snapshot can leave the companion binding blank. Reopening
+  // that profile must allow the normal attach/import path to repair it.
+  {
+    std::ofstream legacy(storage, std::ios::binary | std::ios::trunc);
+    legacy << R"({"version":1,"active_profile_id":"fixture-primary","profiles":[{"id":"fixture-primary","name":"Primary","host":"example.com/ws","port":443,"ca_certificate":""}]})";
+  }
+  crossdesk::SelfHostedProfileStore repaired(storage);
+  CHECK(repaired.Load());
+  CHECK(repaired.CertificateForEndpoint("example.com/ws", 443).empty());
+  CHECK(repaired.SetProfileCertificate("fixture-primary", fixture.pem));
+  crossdesk::SelfHostedProfileStore repaired_reload(storage);
+  CHECK(repaired_reload.Load());
+  CHECK(repaired_reload.CertificateForEndpoint("EXAMPLE.COM/ws", 443) == fixture.pem);
+  CHECK(repaired_reload.Profiles().front().ca_certificate_source.empty());
+
+  // Invalid persisted CA material is rejected without exposing it as usable.
+  {
+    std::ofstream invalid(storage, std::ios::binary | std::ios::trunc);
+    invalid << R"({"version":1,"profiles":[{"id":"bad","name":"Bad","host":"example.com","port":443,"ca_certificate":"not-a-certificate"}]})";
+  }
+  crossdesk::SelfHostedProfileStore invalid_store(storage);
+  CHECK(!invalid_store.Load());
+  CHECK(invalid_store.Profiles().empty());
 
   std::filesystem::remove(storage, ec);
   std::cout << "sp_certificate_test: PASS\n";

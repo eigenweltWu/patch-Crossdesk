@@ -27,7 +27,7 @@ index 15ea38e1e1dc836645c5b465ff295e64daaf372e..f500fd22ede288702c029085a64e0c95
            options.log_directory = value;
          else if (a == "--fps" && command == "view") {
 diff --git a/apps/desktop/src/config_center/config_center.cpp b/apps/desktop/src/config_center/config_center.cpp
-index b95d207024d6eac430f07a508b43798163f893b7..9fe02bb603866a1a9236854812fba71599d4ccb8 100644
+index b95d207024d6eac430f07a508b43798163f893b7..43b84798f9ad0237c889bdf66e8b61d57564b695 100644
 --- a/apps/desktop/src/config_center/config_center.cpp
 +++ b/apps/desktop/src/config_center/config_center.cpp
 @@ -2,6 +2,7 @@
@@ -48,26 +48,42 @@ index b95d207024d6eac430f07a508b43798163f893b7..9fe02bb603866a1a9236854812fba715
  #include "autostart.h"
  #include "platform/autostart_backend.h"
  #include "rd_log.h"
-@@ -33,6 +37,33 @@
+@@ -21,6 +25,7 @@
+ #ifdef _WIN32
+ #include "platform/windows/runtime_daemon.h"
+ #include "platform/windows/service/autostart_control.h"
++#include "platform/windows/service/unattended_config.h"
+ #endif
+ 
+ #ifdef __APPLE__
+@@ -33,6 +38,41 @@
  
  namespace crossdesk {
  
 +#ifdef _WIN32
 +namespace {
 +std::string SharedCertificateJson(const std::string& host, int port,
-+                                  const std::string& pem) {
-+  return nlohmann::json{{"host", host}, {"port", port}, {"pem", pem}}.dump();
++                                  const std::string& pem,
++                                  bool explicit_empty = false) {
++  nlohmann::json value{{"host", host}, {"port", port}, {"pem", pem}};
++  if (explicit_empty) value["explicit_empty"] = true;
++  return value.dump();
 +}
 +bool ReadSharedCertificateJson(const std::string& value, const std::string& host,
-+                               int port, std::string* pem) {
++                               int port, std::string* pem,
++                               bool* explicit_empty = nullptr) {
 +  const auto object = nlohmann::json::parse(value, nullptr, false);
-+  if (!object.is_object() || !object.contains("host") || object["host"] != host ||
++  if (!object.is_object() ||
++      (object.contains("explicit_empty") && !object["explicit_empty"].is_boolean()) ||
++      !object.contains("host") || object["host"] != host ||
 +      !object.contains("port") || object["port"] != port || !object.contains("pem") ||
 +      !object.at("pem").is_string())
 +    return false;
 +  const auto certificate = object.value("pem", std::string{});
 +  if (!certificate.empty() && !SelfHostedProfileStore::IsValidCertificate(certificate)) return false;
 +  if (pem) *pem = certificate;
++  if (explicit_empty) *explicit_empty = certificate.empty() &&
++      object.value("explicit_empty", false);
 +  return true;
 +}
 +std::string CompanionCertificate(const std::string& config_path,
@@ -82,15 +98,18 @@ index b95d207024d6eac430f07a508b43798163f893b7..9fe02bb603866a1a9236854812fba715
  struct ConfigCenter::IniStorage : CSimpleIniA {
    SlintBackendPreference slint_backend = SlintBackendPreference::automatic;
    std::vector<StartingBitrateCorrection> invalid_start_bitrates;
-@@ -506,11 +537,32 @@ std::string ConfigCenter::ExportSharedHostConfig(std::optional<bool> ip_only,
+@@ -506,11 +546,77 @@ std::string ConfigCenter::ExportSharedHostConfig(std::optional<bool> ip_only,
    host.SetBoolValue(section_, "enable_ip_direct", enable_ip.value_or(enable_ip_direct_));
    host.SetBoolValue(section_, "shared_lan_policy", true);
    host.SetBoolValue(section_, "ip_direct_only", ip_only.value_or(IsIpDirectOnly()));
 +#ifdef _WIN32
 +  if (enable_self_hosted_) {
 +    const auto certificate = SharedSignalCertificate(signal_server_host_, signal_server_port_);
++    const bool explicit_empty = certificate.empty() &&
++        SharedSignalCertificateExplicitlyEmpty(signal_server_host_, signal_server_port_);
 +    host.SetValue(section_, "self_hosted_ca_certificate",
-+                  SharedCertificateJson(signal_server_host_, signal_server_port_, certificate).c_str());
++                  SharedCertificateJson(signal_server_host_, signal_server_port_, certificate,
++                                       explicit_empty).c_str());
 +  }
 +#endif
    std::string contents;
@@ -100,37 +119,83 @@ index b95d207024d6eac430f07a508b43798163f893b7..9fe02bb603866a1a9236854812fba715
  
 +#ifdef _WIN32
 +std::string ConfigCenter::SharedSignalCertificate(const std::string& host, int port) const {
-+  // The desktop owns its companion file (including explicit removal). The
-+  // managed service starts from a protected snapshot containing the binding.
++  // The interactive desktop owns its companion file (including explicit
++  // removal). SYSTEM must retain the validated binding supplied by the GUI;
++  // its cache may contain an older or empty companion copy.
 +  std::error_code ec;
-+  if (std::filesystem::exists(SelfHostedProfileStore::DefaultPathForConfig(config_path_), ec))
-+    return CompanionCertificate(config_path_, host, port);
 +  const char* raw = ini_->GetValue(section_, "self_hosted_ca_certificate", nullptr);
 +  std::string certificate;
-+  if (raw && ReadSharedCertificateJson(raw, host, port, &certificate)) return certificate;
-+  return {};
++  const bool configured = raw && ReadSharedCertificateJson(raw, host, port, &certificate);
++  const bool companion_exists = std::filesystem::exists(
++      SelfHostedProfileStore::DefaultPathForConfig(config_path_), ec) && !ec;
++  if (!IsLocalSystemProcess() && companion_exists)
++    return CompanionCertificate(config_path_, host, port);
++  return configured ? certificate : std::string{};
++}
++
++bool ConfigCenter::SharedSignalCertificateExplicitlyEmpty(const std::string& host,
++                                                           int port) const {
++  const char* raw = ini_->GetValue(section_, "self_hosted_ca_certificate", nullptr);
++  if (!raw) return false;
++  std::string ignored;
++  bool explicit_empty = false;
++  return ReadSharedCertificateJson(raw, host, port, &ignored, &explicit_empty) &&
++      explicit_empty;
++}
++
++int ConfigCenter::RepairSharedSignalCertificate(const std::string& host, int port,
++                                                const std::string& pem) {
++  if (!enable_self_hosted_ || signal_server_host_ != host ||
++      signal_server_port_ != port || pem.empty() ||
++      !SelfHostedProfileStore::IsValidCertificate(pem) ||
++      !SharedSignalCertificate(host, port).empty() ||
++      SharedSignalCertificateExplicitlyEmpty(host, port)) return -1;
++  return StoreValues({{"self_hosted_ca_certificate",
++                      SharedCertificateJson(host, port, pem)}});
++}
++
++int ConfigCenter::MarkSharedSignalCertificateRemoved(const std::string& host, int port) {
++  if (!enable_self_hosted_ || signal_server_host_ != host || signal_server_port_ != port)
++    return -1;
++  return StoreValues({{"self_hosted_ca_certificate",
++                      SharedCertificateJson(host, port, "", true)}});
++}
++
++std::string ConfigCenter::SharedSignalCertificateFromHostConfig(
++    const std::string& contents, const std::string& host, int port) {
++  CSimpleIniA config;
++  config.SetUnicode(true);
++  if (config.LoadData(contents.c_str(), contents.size()) < 0) return {};
++  const char* raw = config.GetValue("Settings", "self_hosted_ca_certificate", nullptr);
++  std::string certificate;
++  return raw && ReadSharedCertificateJson(raw, host, port, &certificate)
++      ? certificate : std::string{};
 +}
 +#endif
 +
  int ConfigCenter::ApplySharedHostConfig(const std::string& contents, bool* save_failed,
                                          bool import_ip_policy, bool apply_lan_availability) {
    if (save_failed) *save_failed = false;
-@@ -545,6 +597,14 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents, bool* save_
+@@ -545,6 +651,18 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents, bool* save_
        kDefaultDisableReceiverPaddingProbing);
    const bool trusted = host.GetBoolValue(section_, "trusted_devices_only", false);
    const bool lock = host.GetBoolValue(section_, "lock_on_disconnect", lock_on_disconnect_.load());
 +#ifdef _WIN32
 +  const char* raw_certificate = host.GetValue(section_, "self_hosted_ca_certificate", nullptr);
 +  std::string certificate;
++  bool explicit_empty = false;
 +  if (raw_certificate && (!self_hosted ||
-+      !ReadSharedCertificateJson(raw_certificate, server, static_cast<int>(port), &certificate))) return -1;
-+  if (!raw_certificate && self_hosted)
++      !ReadSharedCertificateJson(raw_certificate, server, static_cast<int>(port),
++                                 &certificate, &explicit_empty))) return -1;
++  // A legacy empty binding can be repaired from the GUI companion. A persisted
++  // explicit-empty tombstone is a user removal and must remain empty.
++  if (self_hosted && certificate.empty() && !explicit_empty && !IsLocalSystemProcess())
 +    certificate = CompanionCertificate(config_path_, server, static_cast<int>(port));
 +#endif
    MiniRtcSignalServerAddress address{};
    if (!IsValidTurnModeValue(turn) || !format ||
        (self_hosted && (port < 1 || port > 65535 ||
-@@ -561,7 +621,13 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents, bool* save_
+@@ -561,7 +679,14 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents, bool* save_
                     {"disable_receiver_padding_probing",
                      disable_receiver_padding_probing ? "true" : "false"},
                     {"trusted_devices_only", trusted ? "true" : "false"},
@@ -139,17 +204,18 @@ index b95d207024d6eac430f07a508b43798163f893b7..9fe02bb603866a1a9236854812fba715
 +#ifdef _WIN32
 +                   , {"self_hosted_ca_certificate",
 +                      SharedCertificateJson(server, static_cast<int>(port),
-+                                           self_hosted ? certificate : "")}
++                                           self_hosted ? certificate : "",
++                                           self_hosted && certificate.empty() && explicit_empty)}
 +#endif
 +                   }) != 0) {
      if (save_failed) *save_failed = true;
      return -1;
    }
 diff --git a/apps/desktop/src/config_center/config_center.h b/apps/desktop/src/config_center/config_center.h
-index d52c1d3daa504d5add9185c67e461940883fd4b0..4eef5cd4638da710cef9fb4103b03ae90a71768c 100644
+index d52c1d3daa504d5add9185c67e461940883fd4b0..d8cebb2b41f888c89caee8c02ff6094cce45d033 100644
 --- a/apps/desktop/src/config_center/config_center.h
 +++ b/apps/desktop/src/config_center/config_center.h
-@@ -173,6 +173,11 @@ class ConfigCenter {
+@@ -173,6 +173,20 @@ class ConfigCenter {
    bool IsPortableServicePromptSuppressed() const;
    std::string GetLastPresentedRelease() const;
    std::string GetFileTransferSavePath() const;
@@ -157,12 +223,21 @@ index d52c1d3daa504d5add9185c67e461940883fd4b0..4eef5cd4638da710cef9fb4103b03ae9
 +#ifdef _WIN32
 +  // Returns the validated certificate bound to exactly this signaling endpoint.
 +  std::string SharedSignalCertificate(const std::string& host, int port) const;
++  bool SharedSignalCertificateExplicitlyEmpty(const std::string& host,
++                                              int port) const;
++  static std::string SharedSignalCertificateFromHostConfig(
++      const std::string& contents, const std::string& host, int port);
++  // Bootstrap-only CAS repair for a missing endpoint CA. Existing bindings,
++  // route changes, and explicit removals are left untouched.
++  int RepairSharedSignalCertificate(const std::string& host, int port,
++                                    const std::string& pem);
++  int MarkSharedSignalCertificateRemoved(const std::string& host, int port);
 +#endif
  
    int Load(LoadMode mode = LoadMode::RepairFile);
    int Save();
 diff --git a/apps/desktop/src/gui/application/gui_application.cpp b/apps/desktop/src/gui/application/gui_application.cpp
-index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f693f89be8ae67910b52c3d822f5bf5431d54e0f 100644
+index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f866875ee0864a2c7c9f6f29ecd9c0e023fa0fcc 100644
 --- a/apps/desktop/src/gui/application/gui_application.cpp
 +++ b/apps/desktop/src/gui/application/gui_application.cpp
 @@ -1,5 +1,6 @@
@@ -209,7 +284,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f693f89be8ae67910b52c3d822f5bf54
    main->set_gallery_resolution_index(ui_->gallery.stream_settings.resolution);
    main->set_gallery_frame_rate_index(ui_->gallery.stream_settings.FrameRateIndex());
    main->set_gallery_resolution_draft(ui_->gallery.stream_settings.resolution);
-@@ -2717,6 +2716,78 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
+@@ -2717,6 +2716,84 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
                                     ? UiText(std::to_string(signal_port))
                                     : slint::SharedString{});
    });
@@ -221,6 +296,12 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f693f89be8ae67910b52c3d822f5bf54
 +  const auto apply_certificate = [this, active_certificate](const std::string& previous) {
 +    SyncCustomPatchUi(true);
 +    if (previous == active_certificate()) return slint::SharedString{};
++#ifdef _WIN32
++    if (!previous.empty() && active_certificate().empty() && config_center_->IsSelfHosted() &&
++        config_center_->MarkSharedSignalCertificateRemoved(
++            config_center_->GetSignalServerHost(), config_center_->GetSignalServerPort()) != 0)
++      return UiText(localization::self_hosted_save_failed[localization_language_index_]);
++#endif
 +    if (!PublishSharedIdentity(true))
 +      return UiText(localization::self_hosted_save_failed[localization_language_index_]);
 +    ApplySettingsFromConfig(true);
@@ -288,7 +369,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f693f89be8ae67910b52c3d822f5bf54
    main->on_cancel_update([this] {
  #if CROSSDESK_HAS_UPDATER
      if (updater_ && updater_->busy()) updater_->Cancel();
-@@ -4447,6 +4518,7 @@ void GuiApplication::SyncMainWindow() {
+@@ -4447,6 +4524,7 @@ void GuiApplication::SyncMainWindow() {
    ui_->main->set_local_id(UiText(FormatPeerId(client_id_)));
    ui_->main->set_local_password(password_saved_);
    ui_->main->set_password_visible(show_password_);
@@ -296,7 +377,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f693f89be8ae67910b52c3d822f5bf54
    {
      std::lock_guard<std::mutex> lock(password_change_mutex_);
      ui_->main->set_password_change_pending(password_change_pending_);
-@@ -4508,7 +4580,7 @@ void GuiApplication::SyncMainWindow() {
+@@ -4508,7 +4586,7 @@ void GuiApplication::SyncMainWindow() {
          main->set_update_check_status(ui::UpdateCheckStatus::CertificateError);
          break;
      }
@@ -305,7 +386,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f693f89be8ae67910b52c3d822f5bf54
      main->set_latest_version(UiText(latest_version_));
      main->set_release_name(UiText(release_name_));
      main->set_release_date(UiText(release_date_));
-@@ -6361,6 +6433,12 @@ void GuiApplication::SyncClipboardNotification() {
+@@ -6361,6 +6439,12 @@ void GuiApplication::SyncClipboardNotification() {
    const bool failed = progress.status == Status::Failed;
    using OfferError = Clipboard::FileOfferError;
    const bool unavailable = snapshot->offer_error != OfferError::NoError;
@@ -318,7 +399,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f693f89be8ae67910b52c3d822f5bf54
    const auto now = std::chrono::steady_clock::now();
    if (!active && now - snapshot->updated > (failed ? 6s : 3s)) {
      clipboard_.DismissNotification(snapshot->id); hide(); return;
-@@ -6380,9 +6458,14 @@ void GuiApplication::SyncClipboardNotification() {
+@@ -6380,9 +6464,14 @@ void GuiApplication::SyncClipboardNotification() {
        if (current->transfer.status == Status::Receiving) clipboard_.CancelFileReceive(id);
        else clipboard_.DismissNotification(id);
      };
@@ -335,7 +416,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f693f89be8ae67910b52c3d822f5bf54
      });
      if (CanUseGlobalPointerPosition()) {
        float x = 0, y = 0;
-@@ -6435,6 +6518,7 @@ void GuiApplication::SyncClipboardNotification() {
+@@ -6435,6 +6524,7 @@ void GuiApplication::SyncClipboardNotification() {
    component->set_active(active); component->set_completed(completed); component->set_failed(failed);
    component->set_action_label(active ? UiText(localization::cancel[localization_language_index_])
                                       : text("关闭"));
@@ -343,7 +424,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f693f89be8ae67910b52c3d822f5bf54
    SDL_Rect bounds{};
    if (!SDL_GetDisplayUsableBounds(ui_->clipboard_notification_display, &bounds)) {
      ui_->clipboard_notification_display = SDL_GetPrimaryDisplay();
-@@ -6515,6 +6599,22 @@ void GuiApplication::SyncFileTransferNotifications() {
+@@ -6515,6 +6605,22 @@ void GuiApplication::SyncFileTransferNotifications() {
      return !live.count(item.first) && (notification.info.batch ||
          notification.presentation.dismissed || notification.presentation.result_seen);
    });
@@ -366,7 +447,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f693f89be8ae67910b52c3d822f5bf54
    for (auto& [id, notification] : ui_->transfer_notifications) {
      auto& info = notification.info;
      if (!live.count(id) && info.status != Status::Completed &&
-@@ -6585,11 +6685,17 @@ void GuiApplication::SyncFileTransferNotifications() {
+@@ -6585,11 +6691,17 @@ void GuiApplication::SyncFileTransferNotifications() {
      auto& window = *ui_->transfer_window;
      RegisterFontAwesome(window->window());
      const auto dismiss = [this] {
@@ -387,7 +468,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f693f89be8ae67910b52c3d822f5bf54
      window->on_open_requested([this] {
        const auto peer = ui_->transfer_details_peer;
        if (!peer.empty()) OpenFileManager(peer, true);
-@@ -6633,6 +6739,7 @@ void GuiApplication::SyncFileTransferNotifications() {
+@@ -6633,6 +6745,7 @@ void GuiApplication::SyncFileTransferNotifications() {
    component->set_can_cancel(ids.size() == 1 && !first.batch && !first.receiving &&
        (first.status == Status::Queued || first.status == Status::Sending));
    component->set_cancel_text(UiText(localization::cancel[localization_language_index_]));
@@ -395,7 +476,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f693f89be8ae67910b52c3d822f5bf54
    auto& window = component->window();
    const auto size = window.size();
    const float scale = std::max(window.scale_factor(), 0.01f);
-@@ -6681,6 +6788,12 @@ void GuiApplication::SyncFileTransferNotifications() {
+@@ -6681,6 +6794,12 @@ void GuiApplication::SyncFileTransferNotifications() {
  
  }
  
@@ -408,7 +489,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f693f89be8ae67910b52c3d822f5bf54
  bool GuiApplication::ValidateSelfHostedSettingsFromUi(bool gallery_window) {
    auto& main = ui_->Window(gallery_window);
    const auto input = std::string(main->get_server_host());
-@@ -7127,6 +7240,11 @@ bool GuiApplication::PersistSettingsFromUi(bool gallery_window) {
+@@ -7127,6 +7246,11 @@ bool GuiApplication::PersistSettingsFromUi(bool gallery_window) {
    std::strncpy(file_transfer_save_path_buf_, path.c_str(),
                 sizeof(file_transfer_save_path_buf_) - 1);
    config_center_->SetFileTransferSavePath(path);
@@ -420,7 +501,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f693f89be8ae67910b52c3d822f5bf54
  
    if (wall_changed) {
      ui_->gallery.stream_settings = *wall_settings;
-@@ -7169,6 +7287,20 @@ void GuiApplication::LoadHistoryWorkspace() {
+@@ -7169,6 +7293,20 @@ void GuiApplication::LoadHistoryWorkspace() {
  }
  
  void GuiApplication::ApplySettingsFromConfig(bool reconnect) {
@@ -755,7 +836,7 @@ index 2976f538632209ab086cfe4fd9558860c86c08b8..da97268e08533a1f16ddc4585390ab32
  
          props->connection_status_.store(MiniRtcConnectionStatus::MiniRtcConnectionConnecting);
 diff --git a/apps/desktop/src/gui/runtime/gui_runtime.cpp b/apps/desktop/src/gui/runtime/gui_runtime.cpp
-index 8f7d31b8b3c48e903abd0ea3ce2e58235be01543..7a6358193b9f604730c3208600133c25d2c04bac 100644
+index 8f7d31b8b3c48e903abd0ea3ce2e58235be01543..1f2546d0b659ead9033e4d517d743a98e9732bda 100644
 --- a/apps/desktop/src/gui/runtime/gui_runtime.cpp
 +++ b/apps/desktop/src/gui/runtime/gui_runtime.cpp
 @@ -1,4 +1,5 @@
@@ -764,7 +845,37 @@ index 8f7d31b8b3c48e903abd0ea3ce2e58235be01543..7a6358193b9f604730c3208600133c25
  
  #include <SDL3/SDL_timer.h>
  
-@@ -366,7 +367,13 @@ int GuiRuntime::CreateConnectionPeer() {
+@@ -321,8 +322,29 @@ bool GuiRuntime::AttachExistingGuiIdentity(bool interactive, std::string& error)
+     error.clear();
+     return true;  // Release the GUI owner before opening the standalone peer.
+   }
++  const auto shared_host = config_center_->IsSelfHosted();
++  const auto shared_host_name = config_center_->GetSignalServerHost();
++  const auto shared_host_port = config_center_->GetSignalServerPort();
++  const auto host_certificate = shared_host
++      ? ConfigCenter::SharedSignalCertificateFromHostConfig(
++          identity->HostConfig(), shared_host_name, shared_host_port)
++      : std::string{};
++  const auto gui_certificate = shared_host
++      ? config_center_->SharedSignalCertificate(shared_host_name, shared_host_port)
++      : std::string{};
+   shared_identity_ = std::move(identity);
+   managed_host_frontend_ = true;
++  // A pre-existing machine snapshot can lack the CA while the GUI companion
++  // still has it. Queue an endpoint-scoped authenticated repair; normal
++  // config IPC remains responsible for user-requested replacement/removal.
++  if (host_certificate.empty() && !gui_certificate.empty() &&
++      !config_center_->SharedSignalCertificateExplicitlyEmpty(shared_host_name, shared_host_port)) {
++    pending_local_config_ =
++        {{"op", "repair_ca"}, {"host", shared_host_name},
++         {"port", shared_host_port}, {"pem", gui_certificate},
++         {"request", ++next_local_config_request_}};
++    local_config_sent_ = false;
++  }
+   return true;
+ }
+ #endif
+@@ -366,7 +388,13 @@ int GuiRuntime::CreateConnectionPeer() {
    if (connection_peer_cleanup_.valid()) return 0;
    {
      std::unique_lock lock(remote_sessions_mutex_);
@@ -779,7 +890,7 @@ index 8f7d31b8b3c48e903abd0ea3ce2e58235be01543..7a6358193b9f604730c3208600133c25
    }
    params_.use_cfg_file = false;
  
-@@ -379,21 +386,15 @@ int GuiRuntime::CreateConnectionPeer() {
+@@ -379,21 +407,15 @@ int GuiRuntime::CreateConnectionPeer() {
  
      std::string current_self_hosted_ip = config_center_->GetSignalServerHost();
      bool use_cached_id = false;
@@ -803,7 +914,7 @@ index 8f7d31b8b3c48e903abd0ea3ce2e58235be01543..7a6358193b9f604730c3208600133c25
      }
  
      if (use_cached_id && strlen(self_hosted_id_) > 0) {
-@@ -515,7 +516,7 @@ int GuiRuntime::CreateConnectionPeer() {
+@@ -515,7 +537,7 @@ int GuiRuntime::CreateConnectionPeer() {
    if (unattended_host_ && devices_.EnsureCaptureReady() != 0) return -1;
    {
      std::unique_lock lock(remote_sessions_mutex_);
@@ -1319,7 +1430,7 @@ index ec51081c59199ad3005742a505ac97e6d9226d49..f2ed1955adcb95a25983ba553bd763cd
  
      if root.release-welcome-open && root.main-unobstructed: Rectangle {
 diff --git a/apps/desktop/src/platform/windows/gui/application/local_host_application.cpp b/apps/desktop/src/platform/windows/gui/application/local_host_application.cpp
-index e197595e3bba933d0ace6e64673abd1efd714172..68fce354c5cebcca8dc3f87e042af883ce2c8c6e 100644
+index e197595e3bba933d0ace6e64673abd1efd714172..c56cc7d13958deccf2df2164e171a85bd756ecab 100644
 --- a/apps/desktop/src/platform/windows/gui/application/local_host_application.cpp
 +++ b/apps/desktop/src/platform/windows/gui/application/local_host_application.cpp
 @@ -106,6 +106,11 @@ void GuiRuntime::PublishLocalHostStatus() {
@@ -1334,7 +1445,37 @@ index e197595e3bba933d0ace6e64673abd1efd714172..68fce354c5cebcca8dc3f87e042af883
        {"controllers", std::move(controllers)},
        {"capture", screen_capturer_is_started_ && host_capture_tick_ != 0 &&
                    SDL_GetTicks() - host_capture_tick_.load() < 2000},
-@@ -347,9 +352,13 @@ void GuiApplication::TickLocalHost() {
+@@ -344,12 +349,43 @@ void GuiApplication::TickLocalHost() {
+             local_host_profile_dirty_ = true;
+           }
+           PublishLocalHostStatus();
++        } else if (op == "repair_ca") {
++          const auto request = message.at("request");
++          bool ok = false;
++          if (!HasActiveSession() && message.at("host").is_string() &&
++              message.at("port").is_number_integer() && message.at("pem").is_string()) {
++            const std::string host = message.at("host").get<std::string>();
++            const int port = message.at("port").get<int>();
++            const std::string pem = message.at("pem").get<std::string>();
++            const auto previous = config_center_->ExportSharedHostConfig();
++            const auto previous_certificate = config_center_->SharedSignalCertificate(host, port);
++            if (previous_certificate.empty() &&
++                config_center_->RepairSharedSignalCertificate(host, port, pem) == 0) {
++              std::string diagnostic;
++              ok = shared_identity_->Publish(config_center_->ExportSharedHostConfig(), diagnostic);
++              if (ok) {
++                ApplySettingsFromConfig(true);
++                local_host_profile_dirty_ = true;
++              } else {
++                config_center_->ApplySharedHostConfig(previous, nullptr, false, true);
++              }
++            }
++          }
++          if (!local_host_->Send({{"op", "config_result"}, {"ok", ok},
++                                  {"request", request}})) {
++            LOG_WARN("Cannot acknowledge CA repair; reconnecting local frontend");
++            local_host_->Reconnect();
++          }
          } else if (op == "config") {
            const auto previous = config_center_->ExportSharedHostConfig();
            const auto server = GetSignalingRoute(*config_center_);
@@ -1349,7 +1490,7 @@ index e197595e3bba933d0ace6e64673abd1efd714172..68fce354c5cebcca8dc3f87e042af883
            if (ok && reconnect && HasActiveSession()) {
              config_center_->ApplySharedHostConfig(previous, nullptr, false, true);
              ok = false;
-@@ -504,12 +513,24 @@ void GuiApplication::TickLocalHost() {
+@@ -504,12 +540,24 @@ void GuiApplication::TickLocalHost() {
                if (changed) ApplySettingsFromConfig(false);
              }
            }
@@ -1540,8 +1681,58 @@ index 403df1905b3e614d621ae4137a6104bc49960228..345e47ce4226d77a941158f5683f759a
    if (lan_bootstrap_) snapshot["lan_bootstrap"] = true;
    const auto contents = snapshot.dump();
    Require(contents.size() <= 256 * 1024, "Shared identity is too large");
+diff --git a/apps/desktop/tests/slint_ui_smoke_test.cpp b/apps/desktop/tests/slint_ui_smoke_test.cpp
+index 3b39e47f27a00641849cb66799cb0592a8a646a5..93ae98dc4b1cd569e5a830cdf344ad80210773fb 100644
+--- a/apps/desktop/tests/slint_ui_smoke_test.cpp
++++ b/apps/desktop/tests/slint_ui_smoke_test.cpp
+@@ -249,6 +249,45 @@ void ConfigureMainCapturePage(
+   } else if (options.page == "self-hosted") {
+     window->set_settings_open(true);
+     window->set_self_host_settings_open(true);
++    // Synthetic, non-device fixtures for deterministic self-hosted profile
++    // screenshots. Keep this page independent of a user's identity store.
++    crossdesk::ui::SelfHostedProfileEntry primary{};
++    primary.id = "fixture-primary";
++    primary.name = "办公信令";
++    primary.host = "signal.example.test";
++    primary.port = "443";
++    primary.endpoint = "signal.example.test:443";
++    primary.active = true;
++    primary.latency = "26";
++    primary.latency_ms_value = 26;
++    primary.latency_status = "ok";
++    primary.certificate_status = "ready";
++    primary.certificate_source = "C:/CrossDesk/certificates/office-relay.crt";
++    crossdesk::ui::SelfHostedProfileEntry backup{};
++    backup.id = "fixture-backup";
++    backup.name = "backup.example.test:8443";
++    backup.host = "backup.example.test";
++    backup.port = "8443";
++    backup.endpoint = "backup.example.test:8443";
++    backup.active = false;
++    backup.latency = "158";
++    backup.latency_ms_value = 158;
++    backup.latency_status = "ok";
++    backup.certificate_status = "none";
++    auto distant = backup;
++    distant.id = "fixture-remote";
++    distant.name = "远程中继";
++    distant.host = "relay.example.test";
++    distant.endpoint = "relay.example.test:8443";
++    distant.latency = "262";
++    distant.latency_ms_value = 262;
++    window->set_self_hosted_profiles(
++        std::make_shared<slint::VectorModel<crossdesk::ui::SelfHostedProfileEntry>>(
++            std::vector{primary, backup, distant}));
++    window->set_self_hosted_enabled(true);
++    window->set_shared_self_hosted_id("123 456 789");
++    window->set_server_host("signal.example.test");
++    window->set_server_port("443");
+   } else if (options.page == "about" || options.page == "about-checking" ||
+              options.page == "about-failed" || options.page == "about-update") {
+     window->set_current_version("v1.3.5-1-20260924");
 diff --git a/apps/desktop/xmake/targets.lua b/apps/desktop/xmake/targets.lua
-index 25863bad309fc02ce6a9ae2cb11e3d2fff4d5230..0592e13288821a02a485f0d38f95fa86d174b38d 100644
+index 25863bad309fc02ce6a9ae2cb11e3d2fff4d5230..73d418ae654156330822ecac2a5a3929532c374f 100644
 --- a/apps/desktop/xmake/targets.lua
 +++ b/apps/desktop/xmake/targets.lua
 @@ -101,13 +101,23 @@ function setup_targets()
@@ -1649,6 +1840,28 @@ index 25863bad309fc02ce6a9ae2cb11e3d2fff4d5230..0592e13288821a02a485f0d38f95fa86
          add_deps("rd_log", "autostart")
          if is_os("linux") then
              add_deps("linux_runtime_daemon")
+@@ -608,6 +663,21 @@ function setup_targets()
+             "deps/submodules/minirtc/src/api",
+             {public = true})
+ 
++    if is_os("windows") then
++        target("config_center_certificate_test")
++            set_kind("binary")
++            set_default(false)
++            add_deps("config_center", "path_manager", "windows_unattended_config")
++            add_packages("asio", "nlohmann_json", "openssl3")
++            add_includedirs("apps/desktop/src", "apps/desktop/src/config_center",
++                "apps/desktop/src/platform/windows/service",
++                "apps/desktop/src/path_manager",
++                "deps/submodules/minirtc/src/api", "deps/submodules/minirtc/src/common")
++            add_files("apps/desktop/tests/config_center_certificate_test.cpp",
++                "apps/desktop/tests/config_center_certificate_stubs.cpp")
++            add_syslinks("Advapi32", "Shell32", "Ole32", "OleAut32", "Taskschd", "Ntdll", "Ws2_32")
++    end
++
+     if is_os("linux") then
+         target("linux_runtime_daemon")
+             set_kind("static")
 diff --git a/apps/mcp/src/common.ts b/apps/mcp/src/common.ts
 index 3e3bc9a3508758980d8309d36acf3ebca7477bbe..df398b2df65531f960c4d9837ab228ecf903f63d 100644
 --- a/apps/mcp/src/common.ts

@@ -205,7 +205,9 @@ bool SelfHostedProfileStore::Load() {
           !item.contains("port") || !item["port"].is_number_integer() ||
           item["port"] < 1 || item["port"] > 65535 ||
           (item.contains("name") && !item["name"].is_string()) ||
-          (item.contains("ca_certificate") && !item["ca_certificate"].is_string()))
+          (item.contains("ca_certificate") && !item["ca_certificate"].is_string()) ||
+          (item.contains("ca_certificate_source") &&
+           !item["ca_certificate_source"].is_string()))
         return false;
       const std::string id = item.value("id", std::string{});
       const std::string name = TrimWhitespace(item.value("name", std::string{}));
@@ -225,7 +227,10 @@ bool SelfHostedProfileStore::Load() {
       if (!certificate.empty() &&
           !CanonicalPemCertificate(certificate, &canonical_certificate))
         return false;
-      loaded.push_back(SelfHostedProfile{id, name, host, port, canonical_certificate});
+      loaded.push_back(SelfHostedProfile{id, name, host, port, canonical_certificate,
+                                         canonical_certificate.empty()
+                                             ? std::string{}
+                                             : item.value("ca_certificate_source", std::string{})});
     }
     profiles_ = std::move(loaded);
   }
@@ -246,7 +251,8 @@ bool SelfHostedProfileStore::Save() const {
                     {"name", profile.name},
                     {"host", profile.host},
                     {"port", profile.port},
-                    {"ca_certificate", profile.ca_certificate}});
+                    {"ca_certificate", profile.ca_certificate},
+                    {"ca_certificate_source", profile.ca_certificate_source}});
   }
   const nlohmann::json doc = {
       {"version", 1},
@@ -317,15 +323,18 @@ SelfHostedProfileStore::ValidationResult SelfHostedProfileStore::UpsertProfile(
       profiles_.begin(), profiles_.end(),
       [&](const SelfHostedProfile& item) { return !id.empty() && item.id == id; });
   const auto destination_certificate = CertificateForEndpoint(parsed->normalized_host, *port);
+  const auto destination_source = CertificateSourceForEndpoint(parsed->normalized_host, *port);
   if (existing != profiles_.end()) {
     existing->name = trimmed_name;
     existing->host = parsed->normalized_host;
     existing->port = *port;
     existing->ca_certificate = destination_certificate;
+    existing->ca_certificate_source = destination_source;
   } else {
     target_id = NextProfileId();
     profiles_.push_back(SelfHostedProfile{target_id, trimmed_name,
-                                          parsed->normalized_host, *port, destination_certificate});
+                                          parsed->normalized_host, *port,
+                                          destination_certificate, destination_source});
     if (active_profile_id_.empty()) {
       active_profile_id_ = target_id;
     }
@@ -374,7 +383,8 @@ bool SelfHostedProfileStore::SetActiveProfileId(const std::string& id) {
 }
 
 bool SelfHostedProfileStore::SetProfileCertificate(
-    const std::string& id, const std::string& pem_certificate) {
+    const std::string& id, const std::string& pem_certificate,
+    const std::string& source_path) {
   auto it = std::find_if(profiles_.begin(), profiles_.end(),
                          [&](const auto& profile) { return profile.id == id; });
   if (it == profiles_.end())
@@ -384,9 +394,12 @@ bool SelfHostedProfileStore::SetProfileCertificate(
     return false;
   const auto key = EndpointHostKey(it->host);
   const auto previous = profiles_;
-  for (auto& profile : profiles_)
-    if (profile.port == it->port && EndpointHostKey(profile.host) == key)
+  for (auto& profile : profiles_) {
+    if (profile.port == it->port && EndpointHostKey(profile.host) == key) {
       profile.ca_certificate = canonical;
+      profile.ca_certificate_source = canonical.empty() ? std::string{} : source_path;
+    }
+  }
   if (Save()) return true;
   profiles_ = previous;
   return false;
@@ -397,6 +410,16 @@ std::string SelfHostedProfileStore::CertificateForEndpoint(std::string_view host
   for (const auto& profile : profiles_)
     if (profile.port == port && EndpointHostKey(profile.host) == key && !profile.ca_certificate.empty())
       return profile.ca_certificate;
+  return {};
+}
+
+std::string SelfHostedProfileStore::CertificateSourceForEndpoint(
+    std::string_view host, int port) const {
+  const auto key = EndpointHostKey(host);
+  for (const auto& profile : profiles_)
+    if (profile.port == port && EndpointHostKey(profile.host) == key &&
+        !profile.ca_certificate.empty())
+      return profile.ca_certificate_source;
   return {};
 }
 

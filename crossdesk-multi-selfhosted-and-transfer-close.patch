@@ -104,7 +104,7 @@ index 0000000000000000000000000000000000000000..0376da54f1e55fa957bf0e190587b02b
 +
 +#endif  // CROSSDESK_SCOPED_DEVICE_IDENTITY_H_
 diff --git a/apps/desktop/src/config_center/config_center.cpp b/apps/desktop/src/config_center/config_center.cpp
-index b95d207024d6eac430f07a508b43798163f893b7..9fe02bb603866a1a9236854812fba71599d4ccb8 100644
+index b95d207024d6eac430f07a508b43798163f893b7..43b84798f9ad0237c889bdf66e8b61d57564b695 100644
 --- a/apps/desktop/src/config_center/config_center.cpp
 +++ b/apps/desktop/src/config_center/config_center.cpp
 @@ -2,6 +2,7 @@
@@ -125,26 +125,42 @@ index b95d207024d6eac430f07a508b43798163f893b7..9fe02bb603866a1a9236854812fba715
  #include "autostart.h"
  #include "platform/autostart_backend.h"
  #include "rd_log.h"
-@@ -33,6 +37,33 @@
+@@ -21,6 +25,7 @@
+ #ifdef _WIN32
+ #include "platform/windows/runtime_daemon.h"
+ #include "platform/windows/service/autostart_control.h"
++#include "platform/windows/service/unattended_config.h"
+ #endif
+ 
+ #ifdef __APPLE__
+@@ -33,6 +38,41 @@
  
  namespace crossdesk {
  
 +#ifdef _WIN32
 +namespace {
 +std::string SharedCertificateJson(const std::string& host, int port,
-+                                  const std::string& pem) {
-+  return nlohmann::json{{"host", host}, {"port", port}, {"pem", pem}}.dump();
++                                  const std::string& pem,
++                                  bool explicit_empty = false) {
++  nlohmann::json value{{"host", host}, {"port", port}, {"pem", pem}};
++  if (explicit_empty) value["explicit_empty"] = true;
++  return value.dump();
 +}
 +bool ReadSharedCertificateJson(const std::string& value, const std::string& host,
-+                               int port, std::string* pem) {
++                               int port, std::string* pem,
++                               bool* explicit_empty = nullptr) {
 +  const auto object = nlohmann::json::parse(value, nullptr, false);
-+  if (!object.is_object() || !object.contains("host") || object["host"] != host ||
++  if (!object.is_object() ||
++      (object.contains("explicit_empty") && !object["explicit_empty"].is_boolean()) ||
++      !object.contains("host") || object["host"] != host ||
 +      !object.contains("port") || object["port"] != port || !object.contains("pem") ||
 +      !object.at("pem").is_string())
 +    return false;
 +  const auto certificate = object.value("pem", std::string{});
 +  if (!certificate.empty() && !SelfHostedProfileStore::IsValidCertificate(certificate)) return false;
 +  if (pem) *pem = certificate;
++  if (explicit_empty) *explicit_empty = certificate.empty() &&
++      object.value("explicit_empty", false);
 +  return true;
 +}
 +std::string CompanionCertificate(const std::string& config_path,
@@ -159,15 +175,18 @@ index b95d207024d6eac430f07a508b43798163f893b7..9fe02bb603866a1a9236854812fba715
  struct ConfigCenter::IniStorage : CSimpleIniA {
    SlintBackendPreference slint_backend = SlintBackendPreference::automatic;
    std::vector<StartingBitrateCorrection> invalid_start_bitrates;
-@@ -506,11 +537,32 @@ std::string ConfigCenter::ExportSharedHostConfig(std::optional<bool> ip_only,
+@@ -506,11 +546,77 @@ std::string ConfigCenter::ExportSharedHostConfig(std::optional<bool> ip_only,
    host.SetBoolValue(section_, "enable_ip_direct", enable_ip.value_or(enable_ip_direct_));
    host.SetBoolValue(section_, "shared_lan_policy", true);
    host.SetBoolValue(section_, "ip_direct_only", ip_only.value_or(IsIpDirectOnly()));
 +#ifdef _WIN32
 +  if (enable_self_hosted_) {
 +    const auto certificate = SharedSignalCertificate(signal_server_host_, signal_server_port_);
++    const bool explicit_empty = certificate.empty() &&
++        SharedSignalCertificateExplicitlyEmpty(signal_server_host_, signal_server_port_);
 +    host.SetValue(section_, "self_hosted_ca_certificate",
-+                  SharedCertificateJson(signal_server_host_, signal_server_port_, certificate).c_str());
++                  SharedCertificateJson(signal_server_host_, signal_server_port_, certificate,
++                                       explicit_empty).c_str());
 +  }
 +#endif
    std::string contents;
@@ -177,37 +196,83 @@ index b95d207024d6eac430f07a508b43798163f893b7..9fe02bb603866a1a9236854812fba715
  
 +#ifdef _WIN32
 +std::string ConfigCenter::SharedSignalCertificate(const std::string& host, int port) const {
-+  // The desktop owns its companion file (including explicit removal). The
-+  // managed service starts from a protected snapshot containing the binding.
++  // The interactive desktop owns its companion file (including explicit
++  // removal). SYSTEM must retain the validated binding supplied by the GUI;
++  // its cache may contain an older or empty companion copy.
 +  std::error_code ec;
-+  if (std::filesystem::exists(SelfHostedProfileStore::DefaultPathForConfig(config_path_), ec))
-+    return CompanionCertificate(config_path_, host, port);
 +  const char* raw = ini_->GetValue(section_, "self_hosted_ca_certificate", nullptr);
 +  std::string certificate;
-+  if (raw && ReadSharedCertificateJson(raw, host, port, &certificate)) return certificate;
-+  return {};
++  const bool configured = raw && ReadSharedCertificateJson(raw, host, port, &certificate);
++  const bool companion_exists = std::filesystem::exists(
++      SelfHostedProfileStore::DefaultPathForConfig(config_path_), ec) && !ec;
++  if (!IsLocalSystemProcess() && companion_exists)
++    return CompanionCertificate(config_path_, host, port);
++  return configured ? certificate : std::string{};
++}
++
++bool ConfigCenter::SharedSignalCertificateExplicitlyEmpty(const std::string& host,
++                                                           int port) const {
++  const char* raw = ini_->GetValue(section_, "self_hosted_ca_certificate", nullptr);
++  if (!raw) return false;
++  std::string ignored;
++  bool explicit_empty = false;
++  return ReadSharedCertificateJson(raw, host, port, &ignored, &explicit_empty) &&
++      explicit_empty;
++}
++
++int ConfigCenter::RepairSharedSignalCertificate(const std::string& host, int port,
++                                                const std::string& pem) {
++  if (!enable_self_hosted_ || signal_server_host_ != host ||
++      signal_server_port_ != port || pem.empty() ||
++      !SelfHostedProfileStore::IsValidCertificate(pem) ||
++      !SharedSignalCertificate(host, port).empty() ||
++      SharedSignalCertificateExplicitlyEmpty(host, port)) return -1;
++  return StoreValues({{"self_hosted_ca_certificate",
++                      SharedCertificateJson(host, port, pem)}});
++}
++
++int ConfigCenter::MarkSharedSignalCertificateRemoved(const std::string& host, int port) {
++  if (!enable_self_hosted_ || signal_server_host_ != host || signal_server_port_ != port)
++    return -1;
++  return StoreValues({{"self_hosted_ca_certificate",
++                      SharedCertificateJson(host, port, "", true)}});
++}
++
++std::string ConfigCenter::SharedSignalCertificateFromHostConfig(
++    const std::string& contents, const std::string& host, int port) {
++  CSimpleIniA config;
++  config.SetUnicode(true);
++  if (config.LoadData(contents.c_str(), contents.size()) < 0) return {};
++  const char* raw = config.GetValue("Settings", "self_hosted_ca_certificate", nullptr);
++  std::string certificate;
++  return raw && ReadSharedCertificateJson(raw, host, port, &certificate)
++      ? certificate : std::string{};
 +}
 +#endif
 +
  int ConfigCenter::ApplySharedHostConfig(const std::string& contents, bool* save_failed,
                                          bool import_ip_policy, bool apply_lan_availability) {
    if (save_failed) *save_failed = false;
-@@ -545,6 +597,14 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents, bool* save_
+@@ -545,6 +651,18 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents, bool* save_
        kDefaultDisableReceiverPaddingProbing);
    const bool trusted = host.GetBoolValue(section_, "trusted_devices_only", false);
    const bool lock = host.GetBoolValue(section_, "lock_on_disconnect", lock_on_disconnect_.load());
 +#ifdef _WIN32
 +  const char* raw_certificate = host.GetValue(section_, "self_hosted_ca_certificate", nullptr);
 +  std::string certificate;
++  bool explicit_empty = false;
 +  if (raw_certificate && (!self_hosted ||
-+      !ReadSharedCertificateJson(raw_certificate, server, static_cast<int>(port), &certificate))) return -1;
-+  if (!raw_certificate && self_hosted)
++      !ReadSharedCertificateJson(raw_certificate, server, static_cast<int>(port),
++                                 &certificate, &explicit_empty))) return -1;
++  // A legacy empty binding can be repaired from the GUI companion. A persisted
++  // explicit-empty tombstone is a user removal and must remain empty.
++  if (self_hosted && certificate.empty() && !explicit_empty && !IsLocalSystemProcess())
 +    certificate = CompanionCertificate(config_path_, server, static_cast<int>(port));
 +#endif
    MiniRtcSignalServerAddress address{};
    if (!IsValidTurnModeValue(turn) || !format ||
        (self_hosted && (port < 1 || port > 65535 ||
-@@ -561,7 +621,13 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents, bool* save_
+@@ -561,7 +679,14 @@ int ConfigCenter::ApplySharedHostConfig(const std::string& contents, bool* save_
                     {"disable_receiver_padding_probing",
                      disable_receiver_padding_probing ? "true" : "false"},
                     {"trusted_devices_only", trusted ? "true" : "false"},
@@ -216,17 +281,18 @@ index b95d207024d6eac430f07a508b43798163f893b7..9fe02bb603866a1a9236854812fba715
 +#ifdef _WIN32
 +                   , {"self_hosted_ca_certificate",
 +                      SharedCertificateJson(server, static_cast<int>(port),
-+                                           self_hosted ? certificate : "")}
++                                           self_hosted ? certificate : "",
++                                           self_hosted && certificate.empty() && explicit_empty)}
 +#endif
 +                   }) != 0) {
      if (save_failed) *save_failed = true;
      return -1;
    }
 diff --git a/apps/desktop/src/config_center/config_center.h b/apps/desktop/src/config_center/config_center.h
-index d52c1d3daa504d5add9185c67e461940883fd4b0..4eef5cd4638da710cef9fb4103b03ae90a71768c 100644
+index d52c1d3daa504d5add9185c67e461940883fd4b0..d8cebb2b41f888c89caee8c02ff6094cce45d033 100644
 --- a/apps/desktop/src/config_center/config_center.h
 +++ b/apps/desktop/src/config_center/config_center.h
-@@ -173,6 +173,11 @@ class ConfigCenter {
+@@ -173,6 +173,20 @@ class ConfigCenter {
    bool IsPortableServicePromptSuppressed() const;
    std::string GetLastPresentedRelease() const;
    std::string GetFileTransferSavePath() const;
@@ -234,19 +300,28 @@ index d52c1d3daa504d5add9185c67e461940883fd4b0..4eef5cd4638da710cef9fb4103b03ae9
 +#ifdef _WIN32
 +  // Returns the validated certificate bound to exactly this signaling endpoint.
 +  std::string SharedSignalCertificate(const std::string& host, int port) const;
++  bool SharedSignalCertificateExplicitlyEmpty(const std::string& host,
++                                              int port) const;
++  static std::string SharedSignalCertificateFromHostConfig(
++      const std::string& contents, const std::string& host, int port);
++  // Bootstrap-only CAS repair for a missing endpoint CA. Existing bindings,
++  // route changes, and explicit removals are left untouched.
++  int RepairSharedSignalCertificate(const std::string& host, int port,
++                                    const std::string& pem);
++  int MarkSharedSignalCertificateRemoved(const std::string& host, int port);
 +#endif
  
    int Load(LoadMode mode = LoadMode::RepairFile);
    int Save();
 diff --git a/apps/desktop/src/config_center/custom_patch_version.h b/apps/desktop/src/config_center/custom_patch_version.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..7b4a729f2823eeca1b09ecada304f2c9abed5098
+index 0000000000000000000000000000000000000000..008dadf5d133102c8547df04d2e406123c494cf0
 --- /dev/null
 +++ b/apps/desktop/src/config_center/custom_patch_version.h
 @@ -0,0 +1,3 @@
 +#pragma once
 +
-+#define CROSSDESK_SP_VERSION "1.0.2"
++#define CROSSDESK_SP_VERSION "1.0.3"
 diff --git a/apps/desktop/src/config_center/legacy_identity_owner.h b/apps/desktop/src/config_center/legacy_identity_owner.h
 new file mode 100644
 index 0000000000000000000000000000000000000000..835ce72aab89e52d1f9d3684a48e722303b8e9ff
@@ -332,10 +407,10 @@ index 0000000000000000000000000000000000000000..ea1c5c13a671449ecb65606377242878
 +}  // namespace crossdesk
 diff --git a/apps/desktop/src/config_center/self_hosted_profiles.cpp b/apps/desktop/src/config_center/self_hosted_profiles.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..719e41a9d3b79ee95ee439f53ebf800d04e80570
+index 0000000000000000000000000000000000000000..9db62eb97e67b534a60e463e25929eb70d1c11b4
 --- /dev/null
 +++ b/apps/desktop/src/config_center/self_hosted_profiles.cpp
-@@ -0,0 +1,441 @@
+@@ -0,0 +1,464 @@
 +#include "self_hosted_profiles.h"
 +
 +#include <algorithm>
@@ -543,7 +618,9 @@ index 0000000000000000000000000000000000000000..719e41a9d3b79ee95ee439f53ebf800d
 +          !item.contains("port") || !item["port"].is_number_integer() ||
 +          item["port"] < 1 || item["port"] > 65535 ||
 +          (item.contains("name") && !item["name"].is_string()) ||
-+          (item.contains("ca_certificate") && !item["ca_certificate"].is_string()))
++          (item.contains("ca_certificate") && !item["ca_certificate"].is_string()) ||
++          (item.contains("ca_certificate_source") &&
++           !item["ca_certificate_source"].is_string()))
 +        return false;
 +      const std::string id = item.value("id", std::string{});
 +      const std::string name = TrimWhitespace(item.value("name", std::string{}));
@@ -563,7 +640,10 @@ index 0000000000000000000000000000000000000000..719e41a9d3b79ee95ee439f53ebf800d
 +      if (!certificate.empty() &&
 +          !CanonicalPemCertificate(certificate, &canonical_certificate))
 +        return false;
-+      loaded.push_back(SelfHostedProfile{id, name, host, port, canonical_certificate});
++      loaded.push_back(SelfHostedProfile{id, name, host, port, canonical_certificate,
++                                         canonical_certificate.empty()
++                                             ? std::string{}
++                                             : item.value("ca_certificate_source", std::string{})});
 +    }
 +    profiles_ = std::move(loaded);
 +  }
@@ -584,7 +664,8 @@ index 0000000000000000000000000000000000000000..719e41a9d3b79ee95ee439f53ebf800d
 +                    {"name", profile.name},
 +                    {"host", profile.host},
 +                    {"port", profile.port},
-+                    {"ca_certificate", profile.ca_certificate}});
++                    {"ca_certificate", profile.ca_certificate},
++                    {"ca_certificate_source", profile.ca_certificate_source}});
 +  }
 +  const nlohmann::json doc = {
 +      {"version", 1},
@@ -655,15 +736,18 @@ index 0000000000000000000000000000000000000000..719e41a9d3b79ee95ee439f53ebf800d
 +      profiles_.begin(), profiles_.end(),
 +      [&](const SelfHostedProfile& item) { return !id.empty() && item.id == id; });
 +  const auto destination_certificate = CertificateForEndpoint(parsed->normalized_host, *port);
++  const auto destination_source = CertificateSourceForEndpoint(parsed->normalized_host, *port);
 +  if (existing != profiles_.end()) {
 +    existing->name = trimmed_name;
 +    existing->host = parsed->normalized_host;
 +    existing->port = *port;
 +    existing->ca_certificate = destination_certificate;
++    existing->ca_certificate_source = destination_source;
 +  } else {
 +    target_id = NextProfileId();
 +    profiles_.push_back(SelfHostedProfile{target_id, trimmed_name,
-+                                          parsed->normalized_host, *port, destination_certificate});
++                                          parsed->normalized_host, *port,
++                                          destination_certificate, destination_source});
 +    if (active_profile_id_.empty()) {
 +      active_profile_id_ = target_id;
 +    }
@@ -712,7 +796,8 @@ index 0000000000000000000000000000000000000000..719e41a9d3b79ee95ee439f53ebf800d
 +}
 +
 +bool SelfHostedProfileStore::SetProfileCertificate(
-+    const std::string& id, const std::string& pem_certificate) {
++    const std::string& id, const std::string& pem_certificate,
++    const std::string& source_path) {
 +  auto it = std::find_if(profiles_.begin(), profiles_.end(),
 +                         [&](const auto& profile) { return profile.id == id; });
 +  if (it == profiles_.end())
@@ -722,9 +807,12 @@ index 0000000000000000000000000000000000000000..719e41a9d3b79ee95ee439f53ebf800d
 +    return false;
 +  const auto key = EndpointHostKey(it->host);
 +  const auto previous = profiles_;
-+  for (auto& profile : profiles_)
-+    if (profile.port == it->port && EndpointHostKey(profile.host) == key)
++  for (auto& profile : profiles_) {
++    if (profile.port == it->port && EndpointHostKey(profile.host) == key) {
 +      profile.ca_certificate = canonical;
++      profile.ca_certificate_source = canonical.empty() ? std::string{} : source_path;
++    }
++  }
 +  if (Save()) return true;
 +  profiles_ = previous;
 +  return false;
@@ -735,6 +823,16 @@ index 0000000000000000000000000000000000000000..719e41a9d3b79ee95ee439f53ebf800d
 +  for (const auto& profile : profiles_)
 +    if (profile.port == port && EndpointHostKey(profile.host) == key && !profile.ca_certificate.empty())
 +      return profile.ca_certificate;
++  return {};
++}
++
++std::string SelfHostedProfileStore::CertificateSourceForEndpoint(
++    std::string_view host, int port) const {
++  const auto key = EndpointHostKey(host);
++  for (const auto& profile : profiles_)
++    if (profile.port == port && EndpointHostKey(profile.host) == key &&
++        !profile.ca_certificate.empty())
++      return profile.ca_certificate_source;
 +  return {};
 +}
 +
@@ -779,10 +877,10 @@ index 0000000000000000000000000000000000000000..719e41a9d3b79ee95ee439f53ebf800d
 +}  // namespace crossdesk
 diff --git a/apps/desktop/src/config_center/self_hosted_profiles.h b/apps/desktop/src/config_center/self_hosted_profiles.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..801f51425ea9e613c15688492b3035f3105fdf21
+index 0000000000000000000000000000000000000000..c58e716a891c45f36d4ac5203cdc65877f721d1b
 --- /dev/null
 +++ b/apps/desktop/src/config_center/self_hosted_profiles.h
-@@ -0,0 +1,114 @@
+@@ -0,0 +1,118 @@
 +#ifndef CROSSDESK_CONFIG_CENTER_SELF_HOSTED_PROFILES_H_
 +#define CROSSDESK_CONFIG_CENTER_SELF_HOSTED_PROFILES_H_
 +
@@ -801,6 +899,7 @@ index 0000000000000000000000000000000000000000..801f51425ea9e613c15688492b3035f3
 +  std::string host;
 +  int port = 0;
 +  std::string ca_certificate;
++  std::string ca_certificate_source;
 +
 +  std::string EndpointText() const {
 +    if (port <= 0) return host;
@@ -816,7 +915,8 @@ index 0000000000000000000000000000000000000000..801f51425ea9e613c15688492b3035f3
 +
 +  bool operator==(const SelfHostedProfile& other) const {
 +    return id == other.id && name == other.name && host == other.host &&
-+           port == other.port && ca_certificate == other.ca_certificate;
++           port == other.port && ca_certificate == other.ca_certificate &&
++           ca_certificate_source == other.ca_certificate_source;
 +  }
 +};
 +
@@ -869,7 +969,8 @@ index 0000000000000000000000000000000000000000..801f51425ea9e613c15688492b3035f3
 +
 +  bool DeleteProfile(const std::string& id);
 +  bool SetProfileCertificate(const std::string& id,
-+                             const std::string& pem_certificate);
++                             const std::string& pem_certificate,
++                             const std::string& source_path = {});
 +  bool SetActiveProfileId(const std::string& id);
 +
 +  const std::vector<SelfHostedProfile>& Profiles() const { return profiles_; }
@@ -877,6 +978,7 @@ index 0000000000000000000000000000000000000000..801f51425ea9e613c15688492b3035f3
 +  const SelfHostedProfile* ActiveProfile() const;
 +  const SelfHostedProfile* FindProfile(const std::string& id) const;
 +  std::string CertificateForEndpoint(std::string_view host, int port) const;
++  std::string CertificateSourceForEndpoint(std::string_view host, int port) const;
 +  static bool IsValidCertificate(const std::string& bytes);
 +
 +  bool MuteTransferNotifications() const {
@@ -898,7 +1000,7 @@ index 0000000000000000000000000000000000000000..801f51425ea9e613c15688492b3035f3
 +
 +#endif  // CROSSDESK_CONFIG_CENTER_SELF_HOSTED_PROFILES_H_
 diff --git a/apps/desktop/src/gui/application/gui_application.cpp b/apps/desktop/src/gui/application/gui_application.cpp
-index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f693f89be8ae67910b52c3d822f5bf5431d54e0f 100644
+index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f866875ee0864a2c7c9f6f29ecd9c0e023fa0fcc 100644
 --- a/apps/desktop/src/gui/application/gui_application.cpp
 +++ b/apps/desktop/src/gui/application/gui_application.cpp
 @@ -1,5 +1,6 @@
@@ -945,7 +1047,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f693f89be8ae67910b52c3d822f5bf54
    main->set_gallery_resolution_index(ui_->gallery.stream_settings.resolution);
    main->set_gallery_frame_rate_index(ui_->gallery.stream_settings.FrameRateIndex());
    main->set_gallery_resolution_draft(ui_->gallery.stream_settings.resolution);
-@@ -2717,6 +2716,78 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
+@@ -2717,6 +2716,84 @@ void GuiApplication::BindMainCallbacks(bool gallery_window) {
                                     ? UiText(std::to_string(signal_port))
                                     : slint::SharedString{});
    });
@@ -957,6 +1059,12 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f693f89be8ae67910b52c3d822f5bf54
 +  const auto apply_certificate = [this, active_certificate](const std::string& previous) {
 +    SyncCustomPatchUi(true);
 +    if (previous == active_certificate()) return slint::SharedString{};
++#ifdef _WIN32
++    if (!previous.empty() && active_certificate().empty() && config_center_->IsSelfHosted() &&
++        config_center_->MarkSharedSignalCertificateRemoved(
++            config_center_->GetSignalServerHost(), config_center_->GetSignalServerPort()) != 0)
++      return UiText(localization::self_hosted_save_failed[localization_language_index_]);
++#endif
 +    if (!PublishSharedIdentity(true))
 +      return UiText(localization::self_hosted_save_failed[localization_language_index_]);
 +    ApplySettingsFromConfig(true);
@@ -1024,7 +1132,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f693f89be8ae67910b52c3d822f5bf54
    main->on_cancel_update([this] {
  #if CROSSDESK_HAS_UPDATER
      if (updater_ && updater_->busy()) updater_->Cancel();
-@@ -4447,6 +4518,7 @@ void GuiApplication::SyncMainWindow() {
+@@ -4447,6 +4524,7 @@ void GuiApplication::SyncMainWindow() {
    ui_->main->set_local_id(UiText(FormatPeerId(client_id_)));
    ui_->main->set_local_password(password_saved_);
    ui_->main->set_password_visible(show_password_);
@@ -1032,7 +1140,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f693f89be8ae67910b52c3d822f5bf54
    {
      std::lock_guard<std::mutex> lock(password_change_mutex_);
      ui_->main->set_password_change_pending(password_change_pending_);
-@@ -4508,7 +4580,7 @@ void GuiApplication::SyncMainWindow() {
+@@ -4508,7 +4586,7 @@ void GuiApplication::SyncMainWindow() {
          main->set_update_check_status(ui::UpdateCheckStatus::CertificateError);
          break;
      }
@@ -1041,7 +1149,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f693f89be8ae67910b52c3d822f5bf54
      main->set_latest_version(UiText(latest_version_));
      main->set_release_name(UiText(release_name_));
      main->set_release_date(UiText(release_date_));
-@@ -6361,6 +6433,12 @@ void GuiApplication::SyncClipboardNotification() {
+@@ -6361,6 +6439,12 @@ void GuiApplication::SyncClipboardNotification() {
    const bool failed = progress.status == Status::Failed;
    using OfferError = Clipboard::FileOfferError;
    const bool unavailable = snapshot->offer_error != OfferError::NoError;
@@ -1054,7 +1162,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f693f89be8ae67910b52c3d822f5bf54
    const auto now = std::chrono::steady_clock::now();
    if (!active && now - snapshot->updated > (failed ? 6s : 3s)) {
      clipboard_.DismissNotification(snapshot->id); hide(); return;
-@@ -6380,9 +6458,14 @@ void GuiApplication::SyncClipboardNotification() {
+@@ -6380,9 +6464,14 @@ void GuiApplication::SyncClipboardNotification() {
        if (current->transfer.status == Status::Receiving) clipboard_.CancelFileReceive(id);
        else clipboard_.DismissNotification(id);
      };
@@ -1071,7 +1179,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f693f89be8ae67910b52c3d822f5bf54
      });
      if (CanUseGlobalPointerPosition()) {
        float x = 0, y = 0;
-@@ -6435,6 +6518,7 @@ void GuiApplication::SyncClipboardNotification() {
+@@ -6435,6 +6524,7 @@ void GuiApplication::SyncClipboardNotification() {
    component->set_active(active); component->set_completed(completed); component->set_failed(failed);
    component->set_action_label(active ? UiText(localization::cancel[localization_language_index_])
                                       : text("关闭"));
@@ -1079,7 +1187,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f693f89be8ae67910b52c3d822f5bf54
    SDL_Rect bounds{};
    if (!SDL_GetDisplayUsableBounds(ui_->clipboard_notification_display, &bounds)) {
      ui_->clipboard_notification_display = SDL_GetPrimaryDisplay();
-@@ -6515,6 +6599,22 @@ void GuiApplication::SyncFileTransferNotifications() {
+@@ -6515,6 +6605,22 @@ void GuiApplication::SyncFileTransferNotifications() {
      return !live.count(item.first) && (notification.info.batch ||
          notification.presentation.dismissed || notification.presentation.result_seen);
    });
@@ -1102,7 +1210,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f693f89be8ae67910b52c3d822f5bf54
    for (auto& [id, notification] : ui_->transfer_notifications) {
      auto& info = notification.info;
      if (!live.count(id) && info.status != Status::Completed &&
-@@ -6585,11 +6685,17 @@ void GuiApplication::SyncFileTransferNotifications() {
+@@ -6585,11 +6691,17 @@ void GuiApplication::SyncFileTransferNotifications() {
      auto& window = *ui_->transfer_window;
      RegisterFontAwesome(window->window());
      const auto dismiss = [this] {
@@ -1123,7 +1231,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f693f89be8ae67910b52c3d822f5bf54
      window->on_open_requested([this] {
        const auto peer = ui_->transfer_details_peer;
        if (!peer.empty()) OpenFileManager(peer, true);
-@@ -6633,6 +6739,7 @@ void GuiApplication::SyncFileTransferNotifications() {
+@@ -6633,6 +6745,7 @@ void GuiApplication::SyncFileTransferNotifications() {
    component->set_can_cancel(ids.size() == 1 && !first.batch && !first.receiving &&
        (first.status == Status::Queued || first.status == Status::Sending));
    component->set_cancel_text(UiText(localization::cancel[localization_language_index_]));
@@ -1131,7 +1239,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f693f89be8ae67910b52c3d822f5bf54
    auto& window = component->window();
    const auto size = window.size();
    const float scale = std::max(window.scale_factor(), 0.01f);
-@@ -6681,6 +6788,12 @@ void GuiApplication::SyncFileTransferNotifications() {
+@@ -6681,6 +6794,12 @@ void GuiApplication::SyncFileTransferNotifications() {
  
  }
  
@@ -1144,7 +1252,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f693f89be8ae67910b52c3d822f5bf54
  bool GuiApplication::ValidateSelfHostedSettingsFromUi(bool gallery_window) {
    auto& main = ui_->Window(gallery_window);
    const auto input = std::string(main->get_server_host());
-@@ -7127,6 +7240,11 @@ bool GuiApplication::PersistSettingsFromUi(bool gallery_window) {
+@@ -7127,6 +7246,11 @@ bool GuiApplication::PersistSettingsFromUi(bool gallery_window) {
    std::strncpy(file_transfer_save_path_buf_, path.c_str(),
                 sizeof(file_transfer_save_path_buf_) - 1);
    config_center_->SetFileTransferSavePath(path);
@@ -1156,7 +1264,7 @@ index 4710e1b9af4a0700f8ff345faeeb52f5ebb9cb19..f693f89be8ae67910b52c3d822f5bf54
  
    if (wall_changed) {
      ui_->gallery.stream_settings = *wall_settings;
-@@ -7169,6 +7287,20 @@ void GuiApplication::LoadHistoryWorkspace() {
+@@ -7169,6 +7293,20 @@ void GuiApplication::LoadHistoryWorkspace() {
  }
  
  void GuiApplication::ApplySettingsFromConfig(bool reconnect) {
@@ -1347,10 +1455,10 @@ index 0000000000000000000000000000000000000000..5113569b4bafa7ce2b9b5f453f11d311
 +#endif
 diff --git a/apps/desktop/src/gui/features/settings/custom_patch_bridge.cpp b/apps/desktop/src/gui/features/settings/custom_patch_bridge.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..95087ced012b75f730c9f4cb25806cdb6d6c073a
+index 0000000000000000000000000000000000000000..59c50065fd1e7579e1c7023e5c78ed8b3e94b16c
 --- /dev/null
 +++ b/apps/desktop/src/gui/features/settings/custom_patch_bridge.cpp
-@@ -0,0 +1,368 @@
+@@ -0,0 +1,372 @@
 +// Asio selects Winsock2 before the desktop and Slint headers include windows.h.
 +#include "features/settings/connection_probe.h"
 +#include "features/settings/custom_patch_bridge.h"
@@ -1448,7 +1556,8 @@ index 0000000000000000000000000000000000000000..95087ced012b75f730c9f4cb25806cdb
 +                          (show_notifications ? "1" : "0");
 +  for (const auto& item : store_.Profiles()) {
 +    signature += "\n" + item.id + "\t" + item.name + "\t" + item.host + ":" +
-+                 std::to_string(item.port) + (item.ca_certificate.empty() ? "\t0" : "\t1");
++                 std::to_string(item.port) + (item.ca_certificate.empty() ? "\t0" : "\t1") +
++                 "\t" + item.ca_certificate_source;
 +  }
 +
 +  const bool signature_changed = signature != last_signature_;
@@ -1471,6 +1580,8 @@ index 0000000000000000000000000000000000000000..95087ced012b75f730c9f4cb25806cdb
 +      entry.latency_status = ToShared("pending");
 +      entry.certificate_status = ToShared(
 +          item.ca_certificate.empty() ? "none" : "ready");
++      entry.certificate_source = ToShared(item.ca_certificate_source);
++      entry.latency_ms_value = 0;
 +      rows.push_back(std::move(entry));
 +    }
 +    ui::UpdateModelRows(*model_, std::move(rows));
@@ -1528,6 +1639,7 @@ index 0000000000000000000000000000000000000000..95087ced012b75f730c9f4cb25806cdb
 +          if (!row || std::string(row->id) != id) return;
 +          row->latency_status = ToShared(ok ? "ok" : "failed");
 +          row->latency = ok ? ToShared(std::to_string(elapsed)) : slint::SharedString{};
++          row->latency_ms_value = ok ? elapsed : 0;
 +          model->set_row_data(i, *row);
 +        }
 +      });
@@ -1684,7 +1796,7 @@ index 0000000000000000000000000000000000000000..95087ced012b75f730c9f4cb25806cdb
 +  input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
 +  if (input.bad() || !input.eof() || input.gcount() == 0) return error();
 +  bytes.resize(static_cast<size_t>(input.gcount()));
-+  if (!store_.SetProfileCertificate(id, bytes)) return error();
++  if (!store_.SetProfileCertificate(id, bytes, path)) return error();
 +  last_signature_.clear();
 +  return {};
 +}
@@ -2109,7 +2221,7 @@ index 2976f538632209ab086cfe4fd9558860c86c08b8..da97268e08533a1f16ddc4585390ab32
  
          props->connection_status_.store(MiniRtcConnectionStatus::MiniRtcConnectionConnecting);
 diff --git a/apps/desktop/src/gui/runtime/gui_runtime.cpp b/apps/desktop/src/gui/runtime/gui_runtime.cpp
-index 8f7d31b8b3c48e903abd0ea3ce2e58235be01543..7a6358193b9f604730c3208600133c25d2c04bac 100644
+index 8f7d31b8b3c48e903abd0ea3ce2e58235be01543..1f2546d0b659ead9033e4d517d743a98e9732bda 100644
 --- a/apps/desktop/src/gui/runtime/gui_runtime.cpp
 +++ b/apps/desktop/src/gui/runtime/gui_runtime.cpp
 @@ -1,4 +1,5 @@
@@ -2118,7 +2230,37 @@ index 8f7d31b8b3c48e903abd0ea3ce2e58235be01543..7a6358193b9f604730c3208600133c25
  
  #include <SDL3/SDL_timer.h>
  
-@@ -366,7 +367,13 @@ int GuiRuntime::CreateConnectionPeer() {
+@@ -321,8 +322,29 @@ bool GuiRuntime::AttachExistingGuiIdentity(bool interactive, std::string& error)
+     error.clear();
+     return true;  // Release the GUI owner before opening the standalone peer.
+   }
++  const auto shared_host = config_center_->IsSelfHosted();
++  const auto shared_host_name = config_center_->GetSignalServerHost();
++  const auto shared_host_port = config_center_->GetSignalServerPort();
++  const auto host_certificate = shared_host
++      ? ConfigCenter::SharedSignalCertificateFromHostConfig(
++          identity->HostConfig(), shared_host_name, shared_host_port)
++      : std::string{};
++  const auto gui_certificate = shared_host
++      ? config_center_->SharedSignalCertificate(shared_host_name, shared_host_port)
++      : std::string{};
+   shared_identity_ = std::move(identity);
+   managed_host_frontend_ = true;
++  // A pre-existing machine snapshot can lack the CA while the GUI companion
++  // still has it. Queue an endpoint-scoped authenticated repair; normal
++  // config IPC remains responsible for user-requested replacement/removal.
++  if (host_certificate.empty() && !gui_certificate.empty() &&
++      !config_center_->SharedSignalCertificateExplicitlyEmpty(shared_host_name, shared_host_port)) {
++    pending_local_config_ =
++        {{"op", "repair_ca"}, {"host", shared_host_name},
++         {"port", shared_host_port}, {"pem", gui_certificate},
++         {"request", ++next_local_config_request_}};
++    local_config_sent_ = false;
++  }
+   return true;
+ }
+ #endif
+@@ -366,7 +388,13 @@ int GuiRuntime::CreateConnectionPeer() {
    if (connection_peer_cleanup_.valid()) return 0;
    {
      std::unique_lock lock(remote_sessions_mutex_);
@@ -2133,7 +2275,7 @@ index 8f7d31b8b3c48e903abd0ea3ce2e58235be01543..7a6358193b9f604730c3208600133c25
    }
    params_.use_cfg_file = false;
  
-@@ -379,21 +386,15 @@ int GuiRuntime::CreateConnectionPeer() {
+@@ -379,21 +407,15 @@ int GuiRuntime::CreateConnectionPeer() {
  
      std::string current_self_hosted_ip = config_center_->GetSignalServerHost();
      bool use_cached_id = false;
@@ -2157,7 +2299,7 @@ index 8f7d31b8b3c48e903abd0ea3ce2e58235be01543..7a6358193b9f604730c3208600133c25
      }
  
      if (use_cached_id && strlen(self_hosted_id_) > 0) {
-@@ -515,7 +516,7 @@ int GuiRuntime::CreateConnectionPeer() {
+@@ -515,7 +537,7 @@ int GuiRuntime::CreateConnectionPeer() {
    if (unattended_host_ && devices_.EnsureCaptureReady() != 0) return -1;
    {
      std::unique_lock lock(remote_sessions_mutex_);
@@ -2674,10 +2816,10 @@ index ec51081c59199ad3005742a505ac97e6d9226d49..f2ed1955adcb95a25983ba553bd763cd
      if root.release-welcome-open && root.main-unobstructed: Rectangle {
 diff --git a/apps/desktop/src/gui/ui/self_hosted_profiles_panel.slint b/apps/desktop/src/gui/ui/self_hosted_profiles_panel.slint
 new file mode 100644
-index 0000000000000000000000000000000000000000..58eb451191be449945884371e8b99a67f8d06e82
+index 0000000000000000000000000000000000000000..674756b91ead74cdd5bd5d2a516be0eea0504133
 --- /dev/null
 +++ b/apps/desktop/src/gui/ui/self_hosted_profiles_panel.slint
-@@ -0,0 +1,667 @@
+@@ -0,0 +1,831 @@
 +import { SettingsDialog, SettingsButton } from "settings_controls.slint";
 +import { WorkbenchStyle } from "workbench_controls.slint";
 +import { ScrollView } from "std-widgets.slint";
@@ -2695,8 +2837,10 @@ index 0000000000000000000000000000000000000000..58eb451191be449945884371e8b99a67
 +    endpoint: string,
 +    active: bool,
 +    latency: string,
++    latency-ms-value: int,
 +    latency-status: string,
 +    certificate-status: string,
++    certificate-source: string,
 +}
 +
 +export global CustomPatchStrings {
@@ -2708,15 +2852,15 @@ index 0000000000000000000000000000000000000000..58eb451191be449945884371e8b99a67
 +    }
 +
 +    public pure function dialog-title() -> string {
-+        return self.tx("自托管多配置管理", "自託管多組態管理", "Self-Hosted Profiles", "Профили своих серверов");
++        return self.tx("自托管服务器", "自託管伺服器", "Self-hosted servers", "Свои серверы");
 +    }
 +    public pure function shared-identity-hint(local-id: string) -> string {
 +        if local-id != "" {
 +            return self.tx(
-+                "当前服务器的设备 ID 与密码（设备 ID：" + local-id + "）",
-+                "目前伺服器的裝置 ID 與密碼（裝置 ID：" + local-id + "）",
-+                "Device ID & password for the current server (ID: " + local-id + ")",
-+                "ID устройства и пароль текущего сервера (ID: " + local-id + ")"
++                "本机在当前服务器的 ID　" + local-id,
++                "本機在目前伺服器的 ID　" + local-id,
++                "Device ID on this server  " + local-id,
++                "ID устройства на этом сервере  " + local-id
 +            );
 +        }
 +        return self.tx(
@@ -2786,10 +2930,22 @@ index 0000000000000000000000000000000000000000..58eb451191be449945884371e8b99a67
 +    public pure function latency-pending() -> string { return self.tx("测试中…", "測試中…", "Checking…", "Проверка…"); }
 +    public pure function latency-failed() -> string { return self.tx("不可达", "無法連線", "Unreachable", "Недоступен"); }
 +    public pure function latency-ms(value: string) -> string { return "TCP · " + value + " ms"; }
++    public pure function latency-ms-value(value: int) -> string { return "TCP · " + value + " ms"; }
 +    public pure function certificate-label() -> string { return self.tx("证书管理", "憑證管理", "Import certificate", "Импорт сертификата"); }
 +    public pure function certificate-none() -> string { return self.tx("未配置自定义证书", "未設定自訂憑證", "System certificate", "Системный сертификат"); }
 +    public pure function certificate-ready() -> string { return self.tx("已信任自定义证书", "已信任自訂憑證", "Custom certificate trusted", "Пользовательский сертификат доверен"); }
 +    public pure function certificate-remove() -> string { return self.tx("移除", "移除", "Remove", "Удалить"); }
++    public pure function certificate-manage() -> string { return self.tx("证书", "憑證", "Certificate", "Сертификат"); }
++    public pure function certificate-details() -> string { return self.tx("证书详情", "憑證詳情", "Certificate details", "Сведения о сертификате"); }
++    public pure function certificate-import() -> string { return self.tx("导入证书", "匯入憑證", "Import", "Импортировать"); }
++    public pure function certificate-replace() -> string { return self.tx("替换证书", "取代憑證", "Replace", "Заменить"); }
++    public pure function certificate-close() -> string { return self.tx("收起", "收起", "Done", "Готово"); }
++    public pure function manage-actions() -> string { return self.tx("管理", "管理", "Manage", "Управление"); }
++    public pure function certificate-source-missing() -> string { return self.tx("历史导入，原路径未记录", "歷史匯入，原路徑未記錄", "Imported previously; original path not recorded", "Импортировано ранее; исходный путь не сохранён"); }
++    public pure function delete-confirm() -> string { return self.tx("确认删除此配置？", "確認刪除此組態？", "Delete this profile?", "Удалить профиль?"); }
++    public pure function delete-warning() -> string { return self.tx("此操作无法撤销。", "此操作無法復原。", "This cannot be undone.", "Это действие нельзя отменить."); }
++    public pure function confirm-delete() -> string { return self.tx("确认删除", "確認刪除", "Delete", "Удалить"); }
++    public pure function cancel-delete() -> string { return self.tx("取消", "取消", "Cancel", "Отмена"); }
 +}
 +
 +export component SelfHostedQuickMenu inherits FlatSurface {
@@ -2955,6 +3111,9 @@ index 0000000000000000000000000000000000000000..58eb451191be449945884371e8b99a67
 +    private property <string> draft-name: "";
 +    private property <string> draft-host: "";
 +    private property <string> draft-port: "9099";
++    private property <string> certificate-id: "";
++    private property <string> delete-id: "";
++    private property <string> actions-id: "";
 +
 +    // op: "select-official" | "select" | "save" | "save-and-use" | "delete"
 +    // returns empty string on success, or localized error text on failure.
@@ -2969,6 +3128,9 @@ index 0000000000000000000000000000000000000000..58eb451191be449945884371e8b99a67
 +        root.draft-host = "";
 +        root.draft-port = "9099";
 +        root.error = "";
++        root.certificate-id = "";
++        root.delete-id = "";
++        root.actions-id = "";
 +        root.editor-open = true;
 +    }
 +
@@ -2977,6 +3139,18 @@ index 0000000000000000000000000000000000000000..58eb451191be449945884371e8b99a67
 +    forward-focus: focus-scope;
 +    focus-scope := FocusScope {
 +        key-pressed(event) => {
++            if event.text == Key.Escape && root.delete-id != "" {
++                root.delete-id = "";
++                return accept;
++            }
++            if event.text == Key.Escape && root.certificate-id != "" {
++                root.certificate-id = "";
++                return accept;
++            }
++            if event.text == Key.Escape && root.actions-id != "" {
++                root.actions-id = "";
++                return accept;
++            }
 +            if event.text == Key.Escape {
 +                if root.editor-open && root.profiles.length > 0 {
 +                    root.editor-open = false;
@@ -2992,10 +3166,12 @@ index 0000000000000000000000000000000000000000..58eb451191be449945884371e8b99a67
 +
 +    dialog := SettingsDialog {
 +        private property <length> scrollbar-gutter: 22px;
++        private property <length> primary-slot: GalleryStrings.language == 2 ? 84px : 62px;
++        private property <length> manage-slot: GalleryStrings.language == 2 ? 96px : 64px;
 +        x: (parent.width - self.width) / 2;
 +        y: (parent.height - self.height) / 2;
 +        width: min(660px, parent.width - 32px);
-+        height: min(440px, parent.height - 32px);
++        height: min(dialog.content-top + content.preferred-height + 20px, parent.height - 32px);
 +        min-width: 0px; max-width: parent.width - 32px;
 +        min-height: 0px; max-height: parent.height - 32px;
 +        title: CustomPatchStrings.dialog-title();
@@ -3023,13 +3199,25 @@ index 0000000000000000000000000000000000000000..58eb451191be449945884371e8b99a67
 +                    background: #eef4ff;
 +                    border-radius: UiRadius.control;
 +                    height: hint-layout.preferred-height;
-+                    hint-layout := VerticalLayout {
-+                        padding: 10px;
++                    hint-layout := HorizontalLayout {
++                        padding: 8px;
++                        padding-left: 12px;
++                        spacing: 8px;
 +                        Text {
++                            horizontal-stretch: 1;
++                            min-width: 0px;
 +                            text: CustomPatchStrings.shared-identity-hint(root.shared-self-hosted-id);
 +                            font-size: 11px;
 +                            color: #285192;
++                            vertical-alignment: center;
 +                            wrap: word-wrap;
++                        }
++                        if !root.editor-open && root.profiles.length > 0: SettingsButton {
++                            height: 26px;
++                            width: self.label-width;
++                            text-size: 11px;
++                            text: CustomPatchStrings.tx("刷新延迟", "重新整理延遲", "Refresh latency", "Обновить задержку");
++                            clicked => { root.refresh-probes(); }
 +                        }
 +                    }
 +                }
@@ -3056,7 +3244,7 @@ index 0000000000000000000000000000000000000000..58eb451191be449945884371e8b99a67
 +                            }
 +                        }
 +                        if !root.self-hosted-enabled: Rectangle {
-+                            width: official-active-label.preferred-width + 16px;
++                            width: dialog.primary-slot;
 +                            height: 22px;
 +                            y: (parent.height - self.height) / 2;
 +                            border-radius: 11px;
@@ -3072,7 +3260,7 @@ index 0000000000000000000000000000000000000000..58eb451191be449945884371e8b99a67
 +                        }
 +                        if root.self-hosted-enabled: SettingsButton {
 +                            y: (parent.height - self.height) / 2;
-+                            width: max(68px, self.label-width);
++                            width: dialog.primary-slot;
 +                            height: 28px;
 +                            text-size: 11px;
 +                            text: CustomPatchStrings.use-now();
@@ -3081,6 +3269,7 @@ index 0000000000000000000000000000000000000000..58eb451191be449945884371e8b99a67
 +                                root.error = root.profile-action("select-official", "", "", "", "");
 +                            }
 +                        }
++                        Rectangle { width: dialog.manage-slot; }
 +                    }
 +                }
 +
@@ -3091,132 +3280,254 @@ index 0000000000000000000000000000000000000000..58eb451191be449945884371e8b99a67
 +                    wrap: word-wrap;
 +                }
 +
-+                for entry in root.profiles: FlatSurface {
-+                    height: 66px;
-+                    background: white;
-+                    outline-color: (root.self-hosted-enabled && entry.active) ? WorkbenchStyle.accent : UiSurface.edge;
-+                    border-radius: UiRadius.control;
-+                    HorizontalLayout {
-+                        padding-left: 12px;
-+                        padding-right: 12px;
-+                        spacing: 6px;
-+                        VerticalLayout {
-+                            alignment: center;
-+                            horizontal-stretch: 1;
-+                            min-width: 0px;
-+                            spacing: 2px;
-+                            HorizontalLayout {
-+                                spacing: 6px;
-+                                Text {
-+                                    text: entry.name;
-+                                    font-size: 12px;
-+                                    font-weight: 600;
-+                                    color: WorkbenchStyle.text;
-+                                    overflow: elide;
-+                                    vertical-alignment: center;
-+                                }
-+                                if entry.active: Rectangle {
-+                                    width: badge-text.preferred-width + 14px;
-+                                    height: 18px;
-+                                    border-radius: 9px;
-+                                    background: root.self-hosted-enabled ? #e6f6ee : #e8efff;
-+                                    badge-text := Text {
-+                                        text: root.self-hosted-enabled
-+                                            ? CustomPatchStrings.active-badge()
-+                                            : CustomPatchStrings.selected-badge();
-+                                        font-size: 10px;
++                for entry in root.profiles: VerticalLayout {
++                    spacing: 6px;
++                    FlatSurface {
++                        height: 58px;
++                        background: root.self-hosted-enabled && entry.active ? #f7faff : white;
++                        outline-color: root.self-hosted-enabled && entry.active ? #a5c3f4 : UiSurface.edge;
++                        border-radius: UiRadius.control;
++                        HorizontalLayout {
++                            padding-left: 12px;
++                            padding-right: 12px;
++                            spacing: 8px;
++                            VerticalLayout {
++                                horizontal-stretch: 1;
++                                min-width: 0px;
++                                alignment: center;
++                                spacing: 2px;
++                                Rectangle {
++                                    height: 22px;
++                                    name-label := Text {
++                                        x: 0px;
++                                        y: 0px;
++                                        width: min(self.preferred-width, max(0px, parent.width - latency-badge.width - 8px));
++                                        height: parent.height;
++                                        text: entry.name;
++                                        font-size: 13px;
 +                                        font-weight: 600;
-+                                        color: root.self-hosted-enabled ? WorkbenchStyle.success : WorkbenchStyle.accent;
-+                                        horizontal-alignment: center;
++                                        color: WorkbenchStyle.text;
++                                        horizontal-alignment: left;
 +                                        vertical-alignment: center;
++                                        overflow: elide;
++                                    }
++                                    latency-badge := Rectangle {
++                                        private property <bool> pending: entry.latency-status == "pending";
++                                        private property <bool> high: entry.latency-status == "failed" || entry.latency-ms-value >= 250;
++                                        private property <bool> medium: entry.latency-ms-value >= 100;
++                                        private property <color> ink: self.pending ? #596779 : self.high ? #a52a2b : self.medium ? #795300 : #136043;
++                                        x: name-label.width + 8px;
++                                        y: (parent.height - self.height) / 2;
++                                        width: latency-content.preferred-width;
++                                        height: 19px;
++                                        border-radius: 5px;
++                                        background: self.pending ? #edf0f3 : self.high ? #fce9e7 : self.medium ? #fff1c7 : #def4e8;
++                                        accessible-role: text;
++                                        accessible-label: latency-reading.text;
++                                        latency-content := HorizontalLayout {
++                                            padding-left: 6px;
++                                            padding-right: 6px;
++                                            spacing: 4px;
++                                            Text {
++                                                text: FontAwesomeIcons.signal;
++                                                font-family: "Font Awesome 6 Free";
++                                                font-weight: 900;
++                                                font-size: 10px;
++                                                color: latency-badge.ink;
++                                                vertical-alignment: center;
++                                            }
++                                            latency-reading := Text {
++                                                text: latency-badge.pending ? CustomPatchStrings.latency-pending()
++                                                    : entry.latency-status == "failed" ? CustomPatchStrings.latency-failed()
++                                                    : entry.latency-ms-value + " ms";
++                                                font-size: 11px;
++                                                font-weight: 600;
++                                                color: latency-badge.ink;
++                                                vertical-alignment: center;
++                                            }
++                                        }
 +                                    }
 +                                }
++                                Text {
++                                    text: (entry.name == entry.endpoint ? "" : entry.endpoint + "  ·  ")
++                                        + (entry.certificate-status == "ready" ? CustomPatchStrings.certificate-ready() : CustomPatchStrings.certificate-none());
++                                    font-size: 11px;
++                                    color: WorkbenchStyle.muted;
++                                    overflow: elide;
++                                }
 +                            }
-+                            Text {
-+                                text: entry.latency-status == "pending" ? CustomPatchStrings.latency-pending()
-+                                    : entry.latency-status == "failed" ? CustomPatchStrings.latency-failed()
-+                                    : entry.latency != "" ? CustomPatchStrings.latency-ms(entry.latency) : "";
-+                                font-size: 10px;
-+                                color: entry.latency-status == "failed" ? #b3261e : WorkbenchStyle.muted;
-+                                overflow: elide;
++                            Rectangle {
++                                width: dialog.primary-slot;
++                                if root.self-hosted-enabled && entry.active: Text {
++                                    text: CustomPatchStrings.active-badge();
++                                    color: WorkbenchStyle.accent;
++                                    font-weight: 600;
++                                    font-size: 11px;
++                                    horizontal-alignment: center;
++                                    vertical-alignment: center;
++                                }
++                                if !(root.self-hosted-enabled && entry.active): SettingsButton {
++                                    width: parent.width;
++                                    height: 28px;
++                                    y: (parent.height - self.height) / 2;
++                                    text: CustomPatchStrings.use-now();
++                                    text-size: 11px;
++                                    enabled: root.editable;
++                                    clicked => { root.error = root.profile-action("select", entry.id, "", "", ""); }
++                                }
 +                            }
-+                            Text {
-+                                text: entry.endpoint;
-+                                font-size: 11px;
-+                                color: WorkbenchStyle.muted;
-+                                overflow: elide;
++                            SettingsButton {
++                                width: dialog.manage-slot;
++                                height: 28px;
++                                y: (parent.height - self.height) / 2;
++                                text: CustomPatchStrings.manage-actions();
++                                text-size: 11px;
++                                clicked => {
++                                    root.error = "";
++                                    root.editor-open = false;
++                                    root.certificate-id = "";
++                                    root.delete-id = "";
++                                    root.actions-id = root.actions-id == entry.id ? "" : entry.id;
++                                }
++                            }
++                        }
++                    }
++
++                    if root.actions-id == entry.id: FlatSurface {
++                        height: actions-layout.preferred-height;
++                        background: #f7f9fd;
++                        outline-color: UiSurface.edge;
++                        border-radius: UiRadius.control;
++                        actions-layout := HorizontalLayout {
++                            padding: 8px;
++                            spacing: 8px;
++                            alignment: end;
++                            SettingsButton {
++                                width: max(54px, self.label-width);
++                                height: 26px;
++                                text-size: 10px;
++                                text: CustomPatchStrings.edit-label();
++                                enabled: root.editable;
++                                clicked => {
++                                    root.actions-id = "";
++                                    root.editing-id = entry.id;
++                                    root.draft-name = entry.name == entry.endpoint ? "" : entry.name;
++                                    root.draft-host = entry.host;
++                                    root.draft-port = entry.port;
++                                    root.error = "";
++                                    root.editor-open = true;
++                                }
++                            }
++                            SettingsButton {
++                                width: max(72px, self.label-width);
++                                height: 26px;
++                                text-size: 10px;
++                                text: CustomPatchStrings.certificate-manage();
++                                enabled: root.editable;
++                                clicked => {
++                                    root.actions-id = "";
++                                    root.certificate-id = entry.id;
++                                }
++                            }
++                            SettingsButton {
++                                width: max(54px, self.label-width);
++                                height: 26px;
++                                text-size: 10px;
++                                quiet: true;
++                                destructive: true;
++                                text: CustomPatchStrings.delete-label();
++                                enabled: root.editable;
++                                clicked => {
++                                    root.actions-id = "";
++                                    root.delete-id = entry.id;
++                                }
++                            }
++                        }
++                    }
++
++                    if root.certificate-id == entry.id: FlatSurface {
++                        height: certificate-layout.preferred-height;
++                        background: #f7f9fd;
++                        outline-color: UiSurface.edge;
++                        border-radius: UiRadius.control;
++                        certificate-layout := VerticalLayout {
++                            padding: 10px;
++                            spacing: 6px;
++                            HorizontalLayout {
++                                Text { horizontal-stretch: 1; text: CustomPatchStrings.certificate-details(); font-size: 12px; font-weight: 600; color: WorkbenchStyle.text; }
++                                SettingsButton {
++                                    width: max(48px, self.label-width);
++                                    height: 22px;
++                                    text-size: 10px;
++                                    quiet: true;
++                                    text: CustomPatchStrings.certificate-close();
++                                    clicked => { root.certificate-id = ""; }
++                                }
 +                            }
 +                            Text {
 +                                text: entry.certificate-status == "ready" ? CustomPatchStrings.certificate-ready() : CustomPatchStrings.certificate-none();
-+                                font-size: 10px;
++                                font-size: 11px;
 +                                color: entry.certificate-status == "ready" ? WorkbenchStyle.success : WorkbenchStyle.muted;
 +                                overflow: elide;
 +                            }
-+                        }
-+                        if !(root.self-hosted-enabled && entry.active): SettingsButton {
-+                            y: (parent.height - self.height) / 2;
-+                            width: max(60px, self.label-width);
-+                            height: 28px;
-+                            text-size: 11px;
-+                            primary: true;
-+                            text: CustomPatchStrings.use-now();
-+                            enabled: root.editable;
-+                            clicked => {
-+                                root.error = root.profile-action("select", entry.id, "", "", "");
++                            if entry.certificate-status == "ready": Text {
++                                text: entry.certificate-source != "" ? CustomPatchStrings.tx("导入位置　", "匯入位置　", "Imported from  ", "Исходный файл  ") + entry.certificate-source : CustomPatchStrings.certificate-source-missing();
++                                font-size: 10px;
++                                color: WorkbenchStyle.muted;
++                                wrap: word-wrap;
++                            }
++                            HorizontalLayout {
++                                spacing: 8px;
++                                SettingsButton {
++                                    width: max(72px, self.label-width);
++                                    height: 26px;
++                                    text-size: 10px;
++                                    text: entry.certificate-status == "ready" ? CustomPatchStrings.certificate-replace() : CustomPatchStrings.certificate-import();
++                                    enabled: root.editable;
++                                    clicked => { root.browse-certificate(entry.id); }
++                                }
++                                if entry.certificate-status == "ready": SettingsButton {
++                                    width: max(60px, self.label-width);
++                                    height: 26px;
++                                    text-size: 10px;
++                                    quiet: true;
++                                    destructive: true;
++                                    text: CustomPatchStrings.certificate-remove();
++                                    enabled: root.editable;
++                                    clicked => { root.error = root.profile-action("clear-certificate", entry.id, "", "", ""); }
++                                }
 +                            }
 +                        }
-+                        SettingsButton {
-+                            y: (parent.height - self.height) / 2;
-+                            width: max(54px, self.label-width);
-+                            height: 28px;
-+                            text-size: 11px;
-+                            quiet: true;
-+                            text: CustomPatchStrings.edit-label();
-+                            enabled: root.editable;
-+                            clicked => {
-+                                root.editing-id = entry.id;
-+                                root.draft-name = entry.name == entry.endpoint ? "" : entry.name;
-+                                root.draft-host = entry.host;
-+                                root.draft-port = entry.port;
-+                                root.error = "";
-+                                root.editor-open = true;
++                    }
++
++                    if root.delete-id == entry.id: FlatSurface {
++                        height: delete-layout.preferred-height;
++                        background: #fff7f5;
++                        outline-color: #e2b6af;
++                        border-radius: UiRadius.control;
++                        delete-layout := VerticalLayout {
++                            padding: 10px;
++                            spacing: 5px;
++                            Text {
++                                text: CustomPatchStrings.delete-confirm() + " " + entry.name;
++                                font-size: 12px;
++                                font-weight: 600;
++                                color: #8f2d24;
++                                overflow: elide;
 +                            }
-+                        }
-+                        SettingsButton {
-+                            y: (parent.height - self.height) / 2;
-+                            width: max(70px, self.label-width);
-+                            height: 28px;
-+                            text-size: 11px;
-+                            quiet: true;
-+                            text: CustomPatchStrings.certificate-label();
-+                            enabled: root.editable;
-+                            clicked => { root.browse-certificate(entry.id); }
-+                        }
-+                        if entry.certificate-status == "ready": SettingsButton {
-+                            y: (parent.height - self.height) / 2;
-+                            width: max(54px, self.label-width);
-+                            height: 28px;
-+                            text-size: 11px;
-+                            quiet: true;
-+                            destructive: true;
-+                            text: CustomPatchStrings.certificate-remove();
-+                            enabled: root.editable;
-+                            clicked => { root.error = root.profile-action("clear-certificate", entry.id, "", "", ""); }
-+                        }
-+                        SettingsButton {
-+                            y: (parent.height - self.height) / 2;
-+                            width: max(54px, self.label-width);
-+                            height: 28px;
-+                            text-size: 11px;
-+                            quiet: true;
-+                            destructive: true;
-+                            text: CustomPatchStrings.delete-label();
-+                            enabled: root.editable;
-+                            clicked => {
-+                                root.error = root.profile-action("delete", entry.id, "", "", "");
-+                                if root.editing-id == entry.id {
-+                                    root.editing-id = "";
-+                                    root.editor-open = root.profiles.length == 0;
++                            Text { text: CustomPatchStrings.delete-warning(); font-size: 10px; color: #8f2d24; }
++                            HorizontalLayout {
++                                spacing: 8px;
++                                alignment: end;
++                                SettingsButton { width: max(58px, self.label-width); height: 26px; text-size: 10px; text: CustomPatchStrings.cancel-delete(); clicked => { root.delete-id = ""; } }
++                                SettingsButton {
++                                    width: max(70px, self.label-width); height: 26px; text-size: 10px; destructive: true;
++                                    text: CustomPatchStrings.confirm-delete(); enabled: root.editable;
++                                    clicked => {
++                                        root.error = root.profile-action("delete", entry.id, "", "", "");
++                                        root.delete-id = "";
++                                        if root.editing-id == entry.id { root.editing-id = ""; root.editor-open = root.profiles.length == 0; }
++                                    }
 +                                }
 +                            }
 +                        }
@@ -3330,11 +3641,6 @@ index 0000000000000000000000000000000000000000..58eb451191be449945884371e8b99a67
 +                    }
 +                }
 +
-+                if !root.editor-open: SettingsButton {
-+                    text: CustomPatchStrings.tx("刷新延迟", "重新整理延遲", "Refresh latency", "Обновить задержку");
-+                    enabled: root.profiles.length > 0;
-+                    clicked => { root.refresh-probes(); }
-+                }
 +                if !root.editor-open && root.error != "": Text {
 +                    text: root.error;
 +                    font-size: 11px;
@@ -3346,7 +3652,7 @@ index 0000000000000000000000000000000000000000..58eb451191be449945884371e8b99a67
 +    }
 +}
 diff --git a/apps/desktop/src/platform/windows/gui/application/local_host_application.cpp b/apps/desktop/src/platform/windows/gui/application/local_host_application.cpp
-index e197595e3bba933d0ace6e64673abd1efd714172..68fce354c5cebcca8dc3f87e042af883ce2c8c6e 100644
+index e197595e3bba933d0ace6e64673abd1efd714172..c56cc7d13958deccf2df2164e171a85bd756ecab 100644
 --- a/apps/desktop/src/platform/windows/gui/application/local_host_application.cpp
 +++ b/apps/desktop/src/platform/windows/gui/application/local_host_application.cpp
 @@ -106,6 +106,11 @@ void GuiRuntime::PublishLocalHostStatus() {
@@ -3361,7 +3667,37 @@ index e197595e3bba933d0ace6e64673abd1efd714172..68fce354c5cebcca8dc3f87e042af883
        {"controllers", std::move(controllers)},
        {"capture", screen_capturer_is_started_ && host_capture_tick_ != 0 &&
                    SDL_GetTicks() - host_capture_tick_.load() < 2000},
-@@ -347,9 +352,13 @@ void GuiApplication::TickLocalHost() {
+@@ -344,12 +349,43 @@ void GuiApplication::TickLocalHost() {
+             local_host_profile_dirty_ = true;
+           }
+           PublishLocalHostStatus();
++        } else if (op == "repair_ca") {
++          const auto request = message.at("request");
++          bool ok = false;
++          if (!HasActiveSession() && message.at("host").is_string() &&
++              message.at("port").is_number_integer() && message.at("pem").is_string()) {
++            const std::string host = message.at("host").get<std::string>();
++            const int port = message.at("port").get<int>();
++            const std::string pem = message.at("pem").get<std::string>();
++            const auto previous = config_center_->ExportSharedHostConfig();
++            const auto previous_certificate = config_center_->SharedSignalCertificate(host, port);
++            if (previous_certificate.empty() &&
++                config_center_->RepairSharedSignalCertificate(host, port, pem) == 0) {
++              std::string diagnostic;
++              ok = shared_identity_->Publish(config_center_->ExportSharedHostConfig(), diagnostic);
++              if (ok) {
++                ApplySettingsFromConfig(true);
++                local_host_profile_dirty_ = true;
++              } else {
++                config_center_->ApplySharedHostConfig(previous, nullptr, false, true);
++              }
++            }
++          }
++          if (!local_host_->Send({{"op", "config_result"}, {"ok", ok},
++                                  {"request", request}})) {
++            LOG_WARN("Cannot acknowledge CA repair; reconnecting local frontend");
++            local_host_->Reconnect();
++          }
          } else if (op == "config") {
            const auto previous = config_center_->ExportSharedHostConfig();
            const auto server = GetSignalingRoute(*config_center_);
@@ -3376,7 +3712,7 @@ index e197595e3bba933d0ace6e64673abd1efd714172..68fce354c5cebcca8dc3f87e042af883
            if (ok && reconnect && HasActiveSession()) {
              config_center_->ApplySharedHostConfig(previous, nullptr, false, true);
              ok = false;
-@@ -504,12 +513,24 @@ void GuiApplication::TickLocalHost() {
+@@ -504,12 +540,24 @@ void GuiApplication::TickLocalHost() {
                if (changed) ApplySettingsFromConfig(false);
              }
            }
@@ -3567,18 +3903,199 @@ index 403df1905b3e614d621ae4137a6104bc49960228..345e47ce4226d77a941158f5683f759a
    if (lan_bootstrap_) snapshot["lan_bootstrap"] = true;
    const auto contents = snapshot.dump();
    Require(contents.size() <= 256 * 1024, "Shared identity is too large");
+diff --git a/apps/desktop/tests/config_center_certificate_stubs.cpp b/apps/desktop/tests/config_center_certificate_stubs.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..74d74b279b7a6e316c61a9363879a2b9f1674c06
+--- /dev/null
++++ b/apps/desktop/tests/config_center_certificate_stubs.cpp
+@@ -0,0 +1,10 @@
++#include "platform/windows/service/autostart_control.h"
++
++namespace crossdesk {
++bool SupportsServiceAutostart() { return false; }
++bool IsServiceAutostartEnabled() { return false; }
++bool ServiceAutostartMatches(bool) { return true; }
++bool SetServiceAutostart(bool, std::string&,
++                         const std::function<bool(std::string&)>&) { return false; }
++bool MigrateServiceAutostart(bool, std::string&) { return false; }
++}  // namespace crossdesk
+diff --git a/apps/desktop/tests/config_center_certificate_test.cpp b/apps/desktop/tests/config_center_certificate_test.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..9986bd80e5eb3e9e18b641e39dc8d73217ae693b
+--- /dev/null
++++ b/apps/desktop/tests/config_center_certificate_test.cpp
+@@ -0,0 +1,108 @@
++#ifdef NDEBUG
++#undef NDEBUG
++#endif
++
++#include <cassert>
++#include <chrono>
++#include <filesystem>
++#include <iostream>
++#include <string>
++
++#include <openssl/evp.h>
++#include <openssl/pem.h>
++#include <openssl/x509.h>
++#include <nlohmann/json.hpp>
++
++#include "config_center/config_center.h"
++
++namespace {
++std::string MakeCertificate() {
++  EVP_PKEY_CTX* context = EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr);
++  assert(context && EVP_PKEY_keygen_init(context) == 1 &&
++         EVP_PKEY_CTX_set_rsa_keygen_bits(context, 1024) == 1);
++  EVP_PKEY* key = nullptr;
++  assert(EVP_PKEY_keygen(context, &key) == 1);
++  EVP_PKEY_CTX_free(context);
++  X509* cert = X509_new();
++  assert(cert && X509_set_version(cert, 2) == 1 &&
++         ASN1_INTEGER_set(X509_get_serialNumber(cert), 7) == 1 &&
++         X509_gmtime_adj(X509_get_notBefore(cert), 0) &&
++         X509_gmtime_adj(X509_get_notAfter(cert), 86400) &&
++         X509_set_pubkey(cert, key) == 1);
++  X509_NAME* name = X509_get_subject_name(cert);
++  assert(X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
++                                    reinterpret_cast<const unsigned char*>("crossdesk-test"),
++                                    -1, -1, 0) == 1 &&
++         X509_set_issuer_name(cert, name) == 1 && X509_sign(cert, key, EVP_sha256()) > 0);
++  BIO* bio = BIO_new(BIO_s_mem());
++  assert(bio && PEM_write_bio_X509(bio, cert) == 1);
++  char* data = nullptr;
++  const long size = BIO_get_mem_data(bio, &data);
++  std::string result(data, static_cast<size_t>(size));
++  BIO_free(bio); X509_free(cert); EVP_PKEY_free(key);
++  return result;
++}
++
++#define CHECK(value) do { \
++  if (!(value)) { std::cerr << "FAIL: " #value << " at line " << __LINE__ << '\\n'; return 1; } \
++} while (false)
++}  // namespace
++
++int main() {
++  const std::string host = "signal.example.test";
++  constexpr int port = 443;
++  const std::string pem = MakeCertificate();
++  const auto root = std::filesystem::temp_directory_path() /
++      ("crossdesk-config-center-cert-" + std::to_string(
++          std::chrono::steady_clock::now().time_since_epoch().count()));
++  const auto path = root / "config.ini";
++  std::error_code ec;
++  std::filesystem::create_directories(root);
++
++  {
++    crossdesk::ConfigCenter config(path.string());
++    CHECK(config.SetServerEndpoint(host, port) == 0);
++    CHECK(config.SetSelfHosted(true) == 0);
++    CHECK(config.SetLanguage(crossdesk::ConfigCenter::LANGUAGE::CHINESE) == 0);
++    CHECK(config.RepairSharedSignalCertificate(host, port, pem) == 0);
++    CHECK(config.SharedSignalCertificate(host, port) == pem);
++    CHECK(config.RepairSharedSignalCertificate(host, port, MakeCertificate()) != 0);
++    CHECK(config.RepairSharedSignalCertificate("other.example.test", port, pem) != 0);
++    CHECK(config.RepairSharedSignalCertificate(host, port, "not-a-certificate") != 0);
++    CHECK(crossdesk::ConfigCenter::SharedSignalCertificateFromHostConfig(
++              config.ExportSharedHostConfig(), host, port) == pem);
++    CHECK(config.MarkSharedSignalCertificateRemoved(host, port) == 0);
++    CHECK(config.SharedSignalCertificate(host, port).empty());
++  }
++  {
++    crossdesk::ConfigCenter reloaded(path.string(), crossdesk::ConfigCenter::LoadMode::ReadOnly);
++    CHECK(reloaded.GetLanguage() == crossdesk::ConfigCenter::LANGUAGE::CHINESE);
++    CHECK(reloaded.SharedSignalCertificate(host, port).empty());
++    CHECK(reloaded.RepairSharedSignalCertificate(host, port, pem) != 0);
++  }
++
++  const auto legacy_path = root / "legacy.ini";
++  {
++    crossdesk::ConfigCenter legacy(legacy_path.string());
++    CHECK(legacy.SetServerEndpoint(host, port) == 0);
++    CHECK(legacy.SetSelfHosted(true) == 0);
++    CHECK(legacy.SharedSignalCertificate(host, port).empty());
++    CHECK(legacy.RepairSharedSignalCertificate(host, port, pem) == 0);
++    CHECK(legacy.SharedSignalCertificate(host, port) == pem);
++  }
++
++  const auto binding = [&](const std::string& route, const std::string& value) {
++    return "[Settings]\nself_hosted_ca_certificate=" +
++        nlohmann::json{{"host", route}, {"port", port}, {"pem", value}}.dump() + "\n";
++  };
++  const std::string good = binding(host, pem);
++  const std::string empty = binding(host, "");
++  const std::string wrong_route = binding("other.example.test", "bad");
++  CHECK(crossdesk::ConfigCenter::SharedSignalCertificateFromHostConfig(good, host, port) == pem);
++  CHECK(crossdesk::ConfigCenter::SharedSignalCertificateFromHostConfig(empty, host, port).empty());
++  CHECK(crossdesk::ConfigCenter::SharedSignalCertificateFromHostConfig(wrong_route, host, port).empty());
++
++  std::filesystem::remove_all(root, ec);
++  std::cout << "config_center_certificate_test: PASS\n";
++  return 0;
++}
+diff --git a/apps/desktop/tests/slint_ui_smoke_test.cpp b/apps/desktop/tests/slint_ui_smoke_test.cpp
+index 3b39e47f27a00641849cb66799cb0592a8a646a5..93ae98dc4b1cd569e5a830cdf344ad80210773fb 100644
+--- a/apps/desktop/tests/slint_ui_smoke_test.cpp
++++ b/apps/desktop/tests/slint_ui_smoke_test.cpp
+@@ -249,6 +249,45 @@ void ConfigureMainCapturePage(
+   } else if (options.page == "self-hosted") {
+     window->set_settings_open(true);
+     window->set_self_host_settings_open(true);
++    // Synthetic, non-device fixtures for deterministic self-hosted profile
++    // screenshots. Keep this page independent of a user's identity store.
++    crossdesk::ui::SelfHostedProfileEntry primary{};
++    primary.id = "fixture-primary";
++    primary.name = "办公信令";
++    primary.host = "signal.example.test";
++    primary.port = "443";
++    primary.endpoint = "signal.example.test:443";
++    primary.active = true;
++    primary.latency = "26";
++    primary.latency_ms_value = 26;
++    primary.latency_status = "ok";
++    primary.certificate_status = "ready";
++    primary.certificate_source = "C:/CrossDesk/certificates/office-relay.crt";
++    crossdesk::ui::SelfHostedProfileEntry backup{};
++    backup.id = "fixture-backup";
++    backup.name = "backup.example.test:8443";
++    backup.host = "backup.example.test";
++    backup.port = "8443";
++    backup.endpoint = "backup.example.test:8443";
++    backup.active = false;
++    backup.latency = "158";
++    backup.latency_ms_value = 158;
++    backup.latency_status = "ok";
++    backup.certificate_status = "none";
++    auto distant = backup;
++    distant.id = "fixture-remote";
++    distant.name = "远程中继";
++    distant.host = "relay.example.test";
++    distant.endpoint = "relay.example.test:8443";
++    distant.latency = "262";
++    distant.latency_ms_value = 262;
++    window->set_self_hosted_profiles(
++        std::make_shared<slint::VectorModel<crossdesk::ui::SelfHostedProfileEntry>>(
++            std::vector{primary, backup, distant}));
++    window->set_self_hosted_enabled(true);
++    window->set_shared_self_hosted_id("123 456 789");
++    window->set_server_host("signal.example.test");
++    window->set_server_port("443");
+   } else if (options.page == "about" || options.page == "about-checking" ||
+              options.page == "about-failed" || options.page == "about-update") {
+     window->set_current_version("v1.3.5-1-20260924");
 diff --git a/apps/desktop/tests/sp_certificate_test.cpp b/apps/desktop/tests/sp_certificate_test.cpp
 new file mode 100644
-index 0000000000000000000000000000000000000000..e7d22b0b54df8653236acbad8447c592f3c85132
+index 0000000000000000000000000000000000000000..dd4a3e7c4e75ba782c2d398d7c140618a21acdb6
 --- /dev/null
 +++ b/apps/desktop/tests/sp_certificate_test.cpp
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,165 @@
 +#ifdef NDEBUG
 +#undef NDEBUG
 +#endif
 +#include <cassert>
 +#include <chrono>
 +#include <filesystem>
++#include <fstream>
 +#include <iostream>
 +#include <string>
 +#include <vector>
@@ -3660,16 +4177,19 @@ index 0000000000000000000000000000000000000000..e7d22b0b54df8653236acbad8447c592
 +        crossdesk::SelfHostedProfileStore::ValidationResult::Ok);
 +  CHECK(store.Profiles().size() == 1);
 +  const std::string first_id = store.Profiles().front().id;
-+  CHECK(store.SetProfileCertificate(first_id, fixture.pem));
++  CHECK(store.SetProfileCertificate(first_id, fixture.pem, "C:/certs/primary.pem"));
 +  CHECK(store.Profiles().front().ca_certificate == fixture.pem);
++  CHECK(store.Profiles().front().ca_certificate_source == "C:/certs/primary.pem");
 +  CHECK(store.CertificateForEndpoint("EXAMPLE.COM/ws", 443) == fixture.pem);
 +
 +  crossdesk::SelfHostedProfileStore reloaded(storage);
 +  CHECK(reloaded.Load());
 +  CHECK(reloaded.Profiles().size() == 1);
 +  CHECK(reloaded.Profiles().front().ca_certificate == fixture.pem);
-+  CHECK(reloaded.SetProfileCertificate(first_id, fixture.der));
++  CHECK(reloaded.Profiles().front().ca_certificate_source == "C:/certs/primary.pem");
++  CHECK(reloaded.SetProfileCertificate(first_id, fixture.der, "C:/certs/reimported.crt"));
 +  CHECK(reloaded.Profiles().front().ca_certificate == fixture.pem);
++  CHECK(reloaded.Profiles().front().ca_certificate_source == "C:/certs/reimported.crt");
 +
 +  const auto before_bad = reloaded.Profiles().front().ca_certificate;
 +  CHECK(!reloaded.SetProfileCertificate(first_id, std::string("bad-der")));
@@ -3684,12 +4204,15 @@ index 0000000000000000000000000000000000000000..e7d22b0b54df8653236acbad8447c592
 +        crossdesk::SelfHostedProfileStore::ValidationResult::Ok);
 +  CHECK(second_id != first_id);
 +  CHECK(reloaded.FindProfile(second_id)->ca_certificate == fixture.pem);
++  CHECK(reloaded.FindProfile(second_id)->ca_certificate_source == "C:/certs/reimported.crt");
 +  CHECK(reloaded.SetProfileCertificate(first_id, ""));
 +  CHECK(reloaded.FindProfile(first_id)->ca_certificate.empty());
++  CHECK(reloaded.FindProfile(first_id)->ca_certificate_source.empty());
 +  CHECK(reloaded.FindProfile(second_id)->ca_certificate.empty());
-+  CHECK(reloaded.SetProfileCertificate(second_id, fixture.pem));
++  CHECK(reloaded.SetProfileCertificate(second_id, fixture.pem, "D:/certs/alias.pem"));
 +  CHECK(reloaded.FindProfile(first_id)->ca_certificate == fixture.pem);
 +  CHECK(reloaded.FindProfile(second_id)->ca_certificate == fixture.pem);
++  CHECK(reloaded.FindProfile(first_id)->ca_certificate_source == "D:/certs/alias.pem");
 +
 +  CHECK(reloaded.UpsertProfile(first_id, "Moved", "example.com/Other", "444") ==
 +        crossdesk::SelfHostedProfileStore::ValidationResult::Ok);
@@ -3698,9 +4221,34 @@ index 0000000000000000000000000000000000000000..e7d22b0b54df8653236acbad8447c592
 +  CHECK(reloaded.UpsertProfile(first_id, "Moved again", "example.com/WS", "443") ==
 +        crossdesk::SelfHostedProfileStore::ValidationResult::Ok);
 +  CHECK(reloaded.FindProfile(first_id)->ca_certificate.empty());
++  CHECK(reloaded.FindProfile(first_id)->ca_certificate_source.empty());
 +  CHECK(reloaded.CertificateForEndpoint("example.com/WS", 443).empty());
 +  CHECK(reloaded.SetProfileCertificate(first_id, ""));
 +  CHECK(reloaded.FindProfile(second_id)->ca_certificate == fixture.pem);
++
++  // A legacy GUI snapshot can leave the companion binding blank. Reopening
++  // that profile must allow the normal attach/import path to repair it.
++  {
++    std::ofstream legacy(storage, std::ios::binary | std::ios::trunc);
++    legacy << R"({"version":1,"active_profile_id":"fixture-primary","profiles":[{"id":"fixture-primary","name":"Primary","host":"example.com/ws","port":443,"ca_certificate":""}]})";
++  }
++  crossdesk::SelfHostedProfileStore repaired(storage);
++  CHECK(repaired.Load());
++  CHECK(repaired.CertificateForEndpoint("example.com/ws", 443).empty());
++  CHECK(repaired.SetProfileCertificate("fixture-primary", fixture.pem));
++  crossdesk::SelfHostedProfileStore repaired_reload(storage);
++  CHECK(repaired_reload.Load());
++  CHECK(repaired_reload.CertificateForEndpoint("EXAMPLE.COM/ws", 443) == fixture.pem);
++  CHECK(repaired_reload.Profiles().front().ca_certificate_source.empty());
++
++  // Invalid persisted CA material is rejected without exposing it as usable.
++  {
++    std::ofstream invalid(storage, std::ios::binary | std::ios::trunc);
++    invalid << R"({"version":1,"profiles":[{"id":"bad","name":"Bad","host":"example.com","port":443,"ca_certificate":"not-a-certificate"}]})";
++  }
++  crossdesk::SelfHostedProfileStore invalid_store(storage);
++  CHECK(!invalid_store.Load());
++  CHECK(invalid_store.Profiles().empty());
 +
 +  std::filesystem::remove(storage, ec);
 +  std::cout << "sp_certificate_test: PASS\n";
@@ -3861,7 +4409,7 @@ index 0000000000000000000000000000000000000000..17fbeb37bb9eaaafababbbc2f503f138
 +  return 0;
 +}
 diff --git a/apps/desktop/xmake/targets.lua b/apps/desktop/xmake/targets.lua
-index 25863bad309fc02ce6a9ae2cb11e3d2fff4d5230..0592e13288821a02a485f0d38f95fa86d174b38d 100644
+index 25863bad309fc02ce6a9ae2cb11e3d2fff4d5230..73d418ae654156330822ecac2a5a3929532c374f 100644
 --- a/apps/desktop/xmake/targets.lua
 +++ b/apps/desktop/xmake/targets.lua
 @@ -101,13 +101,23 @@ function setup_targets()
@@ -3969,6 +4517,28 @@ index 25863bad309fc02ce6a9ae2cb11e3d2fff4d5230..0592e13288821a02a485f0d38f95fa86
          add_deps("rd_log", "autostart")
          if is_os("linux") then
              add_deps("linux_runtime_daemon")
+@@ -608,6 +663,21 @@ function setup_targets()
+             "deps/submodules/minirtc/src/api",
+             {public = true})
+ 
++    if is_os("windows") then
++        target("config_center_certificate_test")
++            set_kind("binary")
++            set_default(false)
++            add_deps("config_center", "path_manager", "windows_unattended_config")
++            add_packages("asio", "nlohmann_json", "openssl3")
++            add_includedirs("apps/desktop/src", "apps/desktop/src/config_center",
++                "apps/desktop/src/platform/windows/service",
++                "apps/desktop/src/path_manager",
++                "deps/submodules/minirtc/src/api", "deps/submodules/minirtc/src/common")
++            add_files("apps/desktop/tests/config_center_certificate_test.cpp",
++                "apps/desktop/tests/config_center_certificate_stubs.cpp")
++            add_syslinks("Advapi32", "Shell32", "Ole32", "OleAut32", "Taskschd", "Ntdll", "Ws2_32")
++    end
++
+     if is_os("linux") then
+         target("linux_runtime_daemon")
+             set_kind("static")
 diff --git a/apps/mcp/src/common.ts b/apps/mcp/src/common.ts
 index 3e3bc9a3508758980d8309d36acf3ebca7477bbe..df398b2df65531f960c4d9837ab228ecf903f63d 100644
 --- a/apps/mcp/src/common.ts

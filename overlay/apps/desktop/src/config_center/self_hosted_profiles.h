@@ -16,6 +16,7 @@ struct SelfHostedProfile {
   std::string host;
   int port = 0;
   std::string ca_certificate;
+  std::string ca_certificate_source;
 
   std::string EndpointText() const {
     if (port <= 0) return host;
@@ -31,7 +32,8 @@ struct SelfHostedProfile {
 
   bool operator==(const SelfHostedProfile& other) const {
     return id == other.id && name == other.name && host == other.host &&
-           port == other.port && ca_certificate == other.ca_certificate;
+           port == other.port && ca_certificate == other.ca_certificate &&
+           ca_certificate_source == other.ca_certificate_source;
   }
 };
 
@@ -84,7 +86,8 @@ class SelfHostedProfileStore {
 
   bool DeleteProfile(const std::string& id);
   bool SetProfileCertificate(const std::string& id,
-                             const std::string& pem_certificate);
+                             const std::string& pem_certificate,
+                             const std::string& source_path = {});
   bool SetActiveProfileId(const std::string& id);
 
   const std::vector<SelfHostedProfile>& Profiles() const { return profiles_; }
@@ -92,6 +95,7 @@ class SelfHostedProfileStore {
   const SelfHostedProfile* ActiveProfile() const;
   const SelfHostedProfile* FindProfile(const std::string& id) const;
   std::string CertificateForEndpoint(std::string_view host, int port) const;
+  std::string CertificateSourceForEndpoint(std::string_view host, int port) const;
   static bool IsValidCertificate(const std::string& bytes);
 
   bool MuteTransferNotifications() const {

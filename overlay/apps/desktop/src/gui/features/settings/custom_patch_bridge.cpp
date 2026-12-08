@@ -95,7 +95,8 @@ void CustomPatchBridge::SyncWindowModels(
                           (show_notifications ? "1" : "0");
   for (const auto& item : store_.Profiles()) {
     signature += "\n" + item.id + "\t" + item.name + "\t" + item.host + ":" +
-                 std::to_string(item.port) + (item.ca_certificate.empty() ? "\t0" : "\t1");
+                 std::to_string(item.port) + (item.ca_certificate.empty() ? "\t0" : "\t1") +
+                 "\t" + item.ca_certificate_source;
   }
 
   const bool signature_changed = signature != last_signature_;
@@ -118,6 +119,8 @@ void CustomPatchBridge::SyncWindowModels(
       entry.latency_status = ToShared("pending");
       entry.certificate_status = ToShared(
           item.ca_certificate.empty() ? "none" : "ready");
+      entry.certificate_source = ToShared(item.ca_certificate_source);
+      entry.latency_ms_value = 0;
       rows.push_back(std::move(entry));
     }
     ui::UpdateModelRows(*model_, std::move(rows));
@@ -175,6 +178,7 @@ void CustomPatchBridge::ProbeSavedEndpoints() {
           if (!row || std::string(row->id) != id) return;
           row->latency_status = ToShared(ok ? "ok" : "failed");
           row->latency = ok ? ToShared(std::to_string(elapsed)) : slint::SharedString{};
+          row->latency_ms_value = ok ? elapsed : 0;
           model->set_row_data(i, *row);
         }
       });
@@ -331,7 +335,7 @@ slint::SharedString CustomPatchBridge::SetProfileCertificate(
   input.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
   if (input.bad() || !input.eof() || input.gcount() == 0) return error();
   bytes.resize(static_cast<size_t>(input.gcount()));
-  if (!store_.SetProfileCertificate(id, bytes)) return error();
+  if (!store_.SetProfileCertificate(id, bytes, path)) return error();
   last_signature_.clear();
   return {};
 }

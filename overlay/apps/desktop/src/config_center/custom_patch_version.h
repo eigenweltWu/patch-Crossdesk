@@ -1,3 +1,3 @@
 #pragma once
 
-#define CROSSDESK_SP_VERSION "1.0.2"
+#define CROSSDESK_SP_VERSION "1.0.3"

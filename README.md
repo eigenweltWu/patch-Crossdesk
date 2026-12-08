@@ -1,20 +1,20 @@
 # CrossDesk 定制补丁
 
-补丁版本 **SP 1.0.2**。桌面端按信令服务器分别保存设备 ID 和连接密码，切回原服务器时恢复对应身份。补丁基于官方 `dev` 提交 `a03fd3ff`，对应 `v1.7.9-14-ga03fd3ff`。官方版本号继续用于 CrossDesk 的更新比较，桌面端的版本显示另附 SP 号。自动化工具可以读取 [sp-version.json](sp-version.json) 的 `sp_version`、`upstream_commit` 和 `minirtc_commit`，也可以执行 `python3 apply_patch.py --version`。
+补丁版本 **SP 1.0.3**。Windows 无人值守服务使用当前信令端点绑定的证书。升级时，桌面端可用已保存的证书修复旧版后台配置里的空绑定。桌面端按信令服务器分别保存设备 ID 和连接密码，切回原服务器时恢复对应身份。补丁基于官方 `dev` 提交 `a03fd3ff`，对应 `v1.7.9-14-ga03fd3ff`。官方版本号继续用于 CrossDesk 的更新比较，桌面端的版本显示另附 SP 号。自动化工具可以读取 [sp-version.json](sp-version.json) 的 `sp_version`、`upstream_commit` 和 `minirtc_commit`，也可以执行 `python3 apply_patch.py --version`。
 
 ## 使用
 
 - **设备身份**以信令主机、有效端口和区分大小写的 WebSocket 路径为范围。首次连接新端点时，客户端向该服务器申请自己的 ID，改名不会改变身份。设备 ID 和密码保存在系统凭据库中。已有凭据读取失败时，客户端会停止该次登录。
 - **从 SP 1.0.1 升级**时，如果只保存了一条自托管配置，旧身份会迁移到它。保存了多条配置且已知哪条签发了原 ID 时，可在首次启动前，在 `config.ini` 所在目录创建 UTF-8 无 BOM 的 `legacy-self-hosted-owner.txt`，只写入该配置在 `crossdesk_ext_settings.json` 中的 `id`。这是配置条目的标识，不是设备 ID 或密码。未指定归属时，旧身份保留待迁移，各新端点按正常注册流程连接。
 
-- **自托管配置**中每条路径显示本机解析地址并建立 TCP 连接所用的毫秒数。点击“刷新延迟”可以重测。共用同一主机和端口的不同 WebSocket 路径可能得到相近的读数。此数值衡量到信令入口的连接时间，桌面视频的端到端延迟需要在会话中测量。
-- **证书管理**支持为已保存的服务器导入一份 PEM 或 DER 编码的 X.509 公共证书（`.crt`、`.cer` 或 `.pem`），也支持替换和移除。证书保存在 CrossDesk 配置中，作用域为该信令主机、端口和区分大小写的路径。相同端点的配置共享证书，改名保留绑定，换地址后使用新地址的绑定。TLS 连接仍校验服务器身份。
+- **自托管配置**中每条路径显示本机解析地址并建立 TCP 连接所用的毫秒数。名称右侧的信号图标显示最近一次测量：低于 100 ms 为绿色，100–249 ms 为黄色，250 ms 及以上为红色。测量中显示灰色，探测失败单独标注。点击“刷新延迟”可以重测。共用同一主机和端口的不同 WebSocket 路径可能得到相近的读数。此数值衡量到信令入口的连接时间，桌面视频的端到端延迟需要在会话中测量。
+- **证书管理**支持为已保存的服务器导入一份 PEM 或 DER 编码的 X.509 公共证书（`.crt`、`.cer` 或 `.pem`），也支持替换和移除。证书详情会显示新导入证书的原文件路径。旧版导入的证书仍可使用，未记录的原路径不会推断。证书内容保存在 CrossDesk 配置中，作用域为该信令主机、端口和区分大小写的路径。相同端点的配置共享证书，改名保留绑定，换地址后使用新地址的绑定。TLS 连接仍校验服务器身份。
 - **MCP → 高级设置**提供官方、自托管和手动输入选项。面板默认跟随本机桌面端当前配置。没有桌面配置时，新设备使用 MCP 自己的默认值，已保存的设备沿用其端点。切换到另一端点连接已保存设备时需要重新输入密码。使用便携桌面版时，可将 `CROSSDESK_DESKTOP_CONFIG_DIR` 指向存有 `config.ini` 与 `crossdesk_ext_settings.json` 的目录。
 - 保留原补丁的多套自托管配置、状态栏快捷切换、文件传输整批关闭及静默设置。关闭传输提示后，后台传输继续执行。
 
 ## 安装和升级
 
-从官方源码目录旁边执行以下命令。Windows 可以使用 `python` 或对应的 `apply_patch.ps1`。已应用原无版本补丁的工作区可直接升级。已应用 SP 1.0.0 的工作区也可直接升级，脚本会使用随包保存的上一版补丁计算迁移差异。
+从官方源码目录旁边执行以下命令。Windows 可以使用 `python` 或对应的 `apply_patch.ps1`。已应用原无版本补丁的工作区可直接升级。SP 1.0.0、1.0.1 和 1.0.2 的工作区均可直接升级。脚本使用对应版本的补丁计算迁移差异。
 
 ~~~sh
 git -C crossdesk submodule update --init --recursive
@@ -55,4 +55,4 @@ python3 crossdesk-custom-patch/apply_patch.py --check crossdesk
 python3 crossdesk-custom-patch/apply_patch.py crossdesk
 ~~~
 
-`overlay/` 存放新增文件，`hooks.patch` 记录对上游已有文件的修改，`legacy/sp-1.0.1.patch`、`legacy/sp-1.0.0.patch` 和 `legacy/unversioned.patch` 依次用于迁移旧安装。完成源码调整后运行 `python3 crossdesk-custom-patch/apply_patch.py --export crossdesk`，同步补丁包及版本清单。导出仅更新补丁已收录的文件。SP 版本的源码定义在 `apps/desktop/src/config_center/custom_patch_version.h`。
+`overlay/` 存放新增文件，`hooks.patch` 记录对上游已有文件的修改，`legacy/sp-1.0.2.patch`、`legacy/sp-1.0.1.patch`、`legacy/sp-1.0.0.patch` 和 `legacy/unversioned.patch` 依次用于迁移旧安装。完成源码调整后运行 `python3 crossdesk-custom-patch/apply_patch.py --export crossdesk`，同步补丁包及版本清单。导出仅更新补丁已收录的文件。SP 版本的源码定义在 `apps/desktop/src/config_center/custom_patch_version.h`。
