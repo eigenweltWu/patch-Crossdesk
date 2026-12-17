@@ -72,6 +72,7 @@ def main() -> int:
             int MiniRtcSetPeerSignalCertificate(MiniRtcPeerPtr*, const void*, size_t);
             int MiniRtcInit(MiniRtcPeerPtr*);
             void MiniRtcDestroyPeer(MiniRtcPeerPtr**);
+            inline int MiniRtcAddDataStream(MiniRtcPeerPtr*, const char*, bool) { return 0; }
             namespace crossdesk { int PeerReconnectSignal(MiniRtcPeerPtr*); }
         ''')
         write(root / "config_center/self_hosted_profiles.h", r'''
@@ -95,6 +96,11 @@ def main() -> int:
         write(root / "common/scoped_device_identity.h", r'''
             #pragma once
             #include <string>
+            namespace crossdesk {
+            inline std::string HistoryServerEndpoint(const std::string& host, int port) {
+              return host + ":" + std::to_string(port);
+            }
+            }
             namespace crossdesk::scoped_device_identity {
             inline std::string Key(const std::string& host, int port) {
               std::string out = host;
@@ -104,6 +110,9 @@ def main() -> int:
             }
         ''')
         write(root / "config_center/config_center.h", "#pragma once\n")
+        write(root / "web_clipboard_protocol.h",
+              '#pragma once\nnamespace web_clipboard { constexpr auto kStream = "clipboard"; }\n')
+        write(root / "config_center/proxy_settings.h", "#pragma once\n#include <string>\nnamespace crossdesk { using ProxySettings = std::string; }\n")
         write(root / "rd_log.h", r'''
             #pragma once
             #define LOG_INFO(...) do {} while (false)
@@ -122,7 +131,7 @@ def main() -> int:
                   : host_(std::move(host)), port_(port), prefix_(std::move(prefix)) {}
               void Deactivate() { active = false; }
               void StopAccepting() {}
-              void SetDirectPeer(MiniRtcPeerPtr*) {}
+              void BindPeer(MiniRtcPeerPtr*) {}
               void SetDirectTransmissionId(const std::string& id) { direct_id = id.substr(0, id.find('@')); }
               MiniRtcSignalStatus SecondarySignalStatus() const { return MiniRtcSignalConnected; }
               struct LoginState { bool IdentityRejected() const { return false; } };
@@ -156,6 +165,8 @@ def main() -> int:
             #include "runtime/peer_event_handler.h"
             namespace crossdesk {
             struct Settings { std::map<std::string, std::string> ids;
+              std::string UnassignedIdentity() const { return {}; }
+              bool HasPendingPasswordChange() const { return false; }
               bool LoadRelayIdentity(const std::string& ns, std::string& out) {
                 auto it = ids.find(ns); if (it == ids.end()) return false; out = it->second; return true;
               }
@@ -171,7 +182,16 @@ def main() -> int:
               int GetDefaultSignalServerPort() const { return default_port; }
               std::string GetSignalServerHost() const { return selected_host; }
               int GetSignalServerPort() const { return selected_port; }
-              std::string GetSignalingProxy() const { return proxy; }
+              std::string GetProxySettings() const { return proxy; }
+              MiniRtcPeerPtr* CreateIdPeer(MiniRtcParams* params, const char* path, int codec, bool self) const {
+                auto* p = MiniRtcCreatePeerWithSignalingProxy(params, path, codec, proxy.c_str());
+                if (p && self) for (auto& route : profiles) {
+                  if (route.host == params->signal_server_ip && route.port == params->signal_server_port &&
+                      !route.ca_certificate.empty())
+                    MiniRtcSetPeerSignalCertificate(p, route.ca_certificate.data(), route.ca_certificate.size());
+                }
+                return p;
+              }
               std::vector<SelfHostedProfile> InboundSelfHostedProfiles() const { return profiles; }
             };
             struct Devices { int EnsureCaptureReady() const { return 0; } struct Info {}; std::vector<Info> display_info_list() const { return {{}}; } };
@@ -183,7 +203,7 @@ def main() -> int:
               bool IdConnectionsAllowed() const { return !config_storage_.ip_only; }
               void RegisterStreams(MiniRtcPeerPtr*, size_t) {}
               bool stopping_ = false, managed_host_frontend_ = false;
-              bool unattended_host_ = false;
+              bool unattended_host_ = false, server_switching_ = false;
               Settings settings_; Config config_storage_; Config* config_center_ = &config_storage_;
               Devices devices_; std::string dll_log_path_; int preferred_video_codec_ = 0;
               MiniRtcParams params_{};
@@ -226,6 +246,7 @@ def main() -> int:
             int main() {
               using crossdesk::GuiRuntime; using crossdesk::SelfHostedProfile;
               GuiRuntime owner;
+              owner.params_.on_signal_exchange = &owner;
               owner.settings_.ids = {{"", "official-id"}, {"secondary.test:9443", "secondary-id"}, {"public.test:9663", "reserved-public-id"}, {"tertiary.test:9553", "tertiary-id"}};
               owner.config_storage_.profiles = {
                 {"secondary", "secondary", "secondary.test", 9443, "SECONDARY-CERT", {}},
@@ -254,6 +275,11 @@ def main() -> int:
               registry.Invalidate(); registry.Reconcile();
               assert(g_destroy_count == 3 && g_create_count == 6 &&
                      g_last_proxy == "proxy-2.test" && owner.relay_controller_routes_.size() == 3);
+              owner.server_switching_ = true;
+              registry.RetirePrimary("secondary.test", 9443);
+              registry.Reconcile();
+              assert(g_destroy_count == 4 && g_create_count == 6);
+              owner.server_switching_ = false;
               owner.config_storage_.selected_host = "secondary.test";
               owner.config_storage_.selected_port = 9443;
               registry.Invalidate(); registry.Reconcile();

@@ -16,7 +16,7 @@ permissions:
 env:
   UPSTREAM_REPOSITORY: https://github.com/kunkundi/crossdesk.git
   XMAKE_VERSION: 3.1.1
-  UPSTREAM_VERSION: 1.7.9
+  UPSTREAM_VERSION: 1.7.12
 
 jobs:
   prepare-source:
@@ -49,7 +49,9 @@ jobs:
           if max(major, minor, patch) > 99 or major * 10000 + minor * 100 + patch > 65535:
               raise SystemExit("SP version components must be 00..99 for native package metadata")
           package_number = major * 10000 + minor * 100 + patch
-          print(f"package_version=1.7.9.{package_number}")
+          if manifest["upstream_version"] != os.environ["UPSTREAM_VERSION"]:
+              raise SystemExit("CrossDesk version does not match sp-version.json")
+          print(f"package_version={manifest['upstream_version']}.{package_number}")
           PY
 
   build-linux:
@@ -139,6 +141,7 @@ jobs:
           UPSTREAM_COMMIT: ${{ needs.prepare-source.outputs.upstream_commit }}
           MINIRTC_COMMIT: ${{ needs.prepare-source.outputs.minirtc_commit }}
         run: |
+          git config --global core.autocrlf false
           git clone $env:UPSTREAM_REPOSITORY crossdesk
           git -C crossdesk checkout --detach $env:UPSTREAM_COMMIT
           git -C crossdesk submodule update --init --recursive

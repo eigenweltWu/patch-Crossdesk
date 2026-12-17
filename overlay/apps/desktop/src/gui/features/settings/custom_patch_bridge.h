@@ -3,7 +3,7 @@
 
 #include <chrono>
 #include <atomic>
-#include <functional>
+#include <optional>
 #include <memory>
 #include <string>
 
@@ -21,25 +21,19 @@ namespace crossdesk {
 // upstream updates rarely conflict with custom functionality.
 class CustomPatchBridge {
  public:
-  struct ProfileActionHooks {
-    std::function<bool()> is_switching_busy;
-    std::function<bool()> publish_and_apply;
-    std::function<void()> sync_ui_draft;
-    std::function<bool()> publish_inventory;
-  };
-
   CustomPatchBridge();
   ~CustomPatchBridge();
 
-  void Initialize(ConfigCenter& config);
+  void Initialize(const ConfigCenter& config);
 
   void SyncWindowModels(
       const slint::ComponentHandle<ui::MainWindow>& main_window,
       const slint::ComponentHandle<ui::MainWindow>& wall_window,
       const ConfigCenter& config,
-      const char* raw_self_hosted_identity,
-      bool sync_settings_draft = false);
+      const char* raw_self_hosted_identity);
 
+  // The caller must run any requested switch through the registration
+  // owner's authenticated trial before changing the active endpoint.
   slint::SharedString HandleProfileAction(
       ConfigCenter& config,
       int language_index,
@@ -47,8 +41,8 @@ class CustomPatchBridge {
       const std::string& id,
       const std::string& name,
       const std::string& host,
-      const std::string& port,
-      const ProfileActionHooks& hooks);
+      int port,
+      std::optional<SignalServer>& switch_target);
 
   slint::SharedString SetProfileCertificate(
       int language_index, const std::string& id, const std::string& path);

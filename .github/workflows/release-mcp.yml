@@ -126,6 +126,7 @@ jobs:
       - name: Checkout pinned source and apply SP
         shell: bash
         run: |
+          git config --global core.autocrlf false
           git clone "$UPSTREAM_REPOSITORY" crossdesk
           git -C crossdesk checkout --detach "$UPSTREAM_COMMIT"
           git -C crossdesk submodule update --init --recursive

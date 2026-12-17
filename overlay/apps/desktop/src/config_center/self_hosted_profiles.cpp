@@ -120,12 +120,6 @@ bool WriteTextAtomically(const std::filesystem::path& target,
   }
   std::filesystem::rename(temp, target, ec);
   if (!ec) return true;
-#ifdef _WIN32
-  std::filesystem::remove(target, ec);
-  ec.clear();
-  std::filesystem::rename(temp, target, ec);
-  if (!ec) return true;
-#endif
   std::filesystem::remove(temp, ec);
   return false;
 }
@@ -138,8 +132,7 @@ SelfHostedProfileStore::SelfHostedProfileStore(
       parser_(parser ? std::move(parser) : DefaultAddressParser()) {}
 
 std::filesystem::path SelfHostedProfileStore::DefaultPathForConfig(
-    const std::string& config_ini_path) {
-  const auto config_file = PathFromUtf8(config_ini_path);
+    const std::filesystem::path& config_file) {
   const auto parent = config_file.parent_path();
   return parent.empty() ? std::filesystem::path("crossdesk_ext_settings.json")
                         : (parent / "crossdesk_ext_settings.json");
@@ -211,9 +204,12 @@ bool SelfHostedProfileStore::Load() {
         return false;
       const std::string id = item.value("id", std::string{});
       const std::string name = TrimWhitespace(item.value("name", std::string{}));
-      const std::string host = TrimWhitespace(item.value("host", std::string{}));
+      const auto parsed = parser_(TrimWhitespace(item.value("host", std::string{})));
+      if (!parsed) return false;
+      const auto& host = parsed->normalized_host;
       const int port = item.value("port", 0);
-      if (id.empty() || host.empty() || port < 1 || port > 65535) {
+      if (id.empty() || host.empty() || port < 1 || port > 65535 ||
+          (parsed->embedded_port && parsed->embedded_port != port)) {
         return false;
       }
       const bool duplicate_id = std::any_of(
@@ -276,7 +272,7 @@ void SelfHostedProfileStore::SyncWithConfiguredEndpoint(
 
   const auto found = std::find_if(
       profiles_.begin(), profiles_.end(), [&](const SelfHostedProfile& item) {
-        return item.host == host && item.port == configured_port;
+        return EndpointHostKey(item.host) == EndpointHostKey(host) && item.port == configured_port;
       });
   if (found != profiles_.end()) {
     if (self_hosted_enabled || active_profile_id_.empty()) {
@@ -348,6 +344,19 @@ SelfHostedProfileStore::ValidationResult SelfHostedProfileStore::UpsertProfile(
 
   if (out_id) *out_id = target_id;
   return ValidationResult::Ok;
+}
+
+bool SelfHostedProfileStore::ReplaceProfiles(std::vector<SelfHostedProfile> profiles) {
+  if (profiles == profiles_) return true;
+  auto previous = std::move(profiles_);
+  const auto previous_active = active_profile_id_;
+  profiles_ = std::move(profiles);
+  if (!FindProfile(active_profile_id_))
+    active_profile_id_ = profiles_.empty() ? std::string{} : profiles_.front().id;
+  if (Save()) return true;
+  profiles_ = std::move(previous);
+  active_profile_id_ = previous_active;
+  return false;
 }
 
 bool SelfHostedProfileStore::DeleteProfile(const std::string& id) {

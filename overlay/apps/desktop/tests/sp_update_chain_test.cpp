@@ -67,12 +67,13 @@ int main(int argc, char** argv) {
     const auto envelope = crossdesk::updater::SignedDownload(manifest.dump(), platform);
     CHECK(!envelope.empty());
 
-    // The production artifact must be signed by the pinned SP key and newer than 1.0.3.
+    // The production artifact must be signed by the pinned SP key and newer than 1.0.5.
     const auto artifact = crossdesk::updater::VerifyEnvelope(
-        envelope, crossdesk::updater::SpPublicKey(), platform, "1.0.3");
+        envelope, crossdesk::updater::SpPublicKey(), platform, "1.0.5");
     CHECK(artifact.channel == "crossdesk-sp");
     CHECK(artifact.version == crossdesk::updater::SpVersion());
     CHECK(artifact.platform == platform);
+    CHECK(artifact.package_version == crossdesk::updater::PackageVersion());
     CHECK(artifact.url == crossdesk::updater::DownloadUrl(manifest.dump(), platform,
                                                           artifact.version));
 
@@ -85,12 +86,12 @@ int main(int argc, char** argv) {
     auto signature = tampered.at("signature").get<std::string>();
     signature.back() = signature.back() == '0' ? '1' : '0';
     tampered["signature"] = signature;
-    CHECK(Rejects(tampered.dump(), crossdesk::updater::SpPublicKey(), platform, "1.0.3"));
+    CHECK(Rejects(tampered.dump(), crossdesk::updater::SpPublicKey(), platform, "1.0.5"));
     CHECK(Rejects(envelope, crossdesk::updater::SpPublicKey(),
-                  platform == "windows-x64" ? "windows-x86" : "windows-x64", "1.0.3"));
+                  platform == "windows-x64" ? "windows-x86" : "windows-x64", "1.0.5"));
 
     if (download) {
-      for (const std::string installed : {std::string("1.0.3"), artifact.version}) {
+      for (const std::string installed : {std::string("1.0.5"), artifact.version}) {
         crossdesk::UpdateChecker checker(installed);
         checker.Poll();
         CHECK(checker.status() == crossdesk::UpdateChecker::Status::Checking);

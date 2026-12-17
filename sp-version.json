@@ -1,5 +1,6 @@
 {
-  "sp_version": "1.0.5",
-  "upstream_commit": "a03fd3ff46dc0cc4b671f43fdd7bd379dd0968ee",
-  "minirtc_commit": "37e630d451c58e8a077fe9752fa2f1f9e10f01f3"
+  "sp_version": "1.0.6",
+  "upstream_version": "1.7.12",
+  "upstream_commit": "7c6cdb853e8e8396e7b99a06da22de37e835fed9",
+  "minirtc_commit": "ff248d3724b86b2ad19f49ec7395c6be112b126e"
 }

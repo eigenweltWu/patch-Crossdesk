@@ -62,7 +62,7 @@ class SelfHostedProfileStore {
                                   AddressParser parser = {});
 
   static std::filesystem::path DefaultPathForConfig(
-      const std::string& config_ini_path);
+      const std::filesystem::path& config_ini_path);
   static AddressParser DefaultAddressParser();
 
   void SetStoragePath(std::filesystem::path storage_path);
@@ -84,6 +84,9 @@ class SelfHostedProfileStore {
                                  const std::string& raw_port,
                                  std::string* out_id = nullptr);
 
+  // Replace one complete, validated server list without exposing intermediate
+  // additions or deletions to the listener registry.
+  bool ReplaceProfiles(std::vector<SelfHostedProfile> profiles);
   bool DeleteProfile(const std::string& id);
   bool SetProfileCertificate(const std::string& id,
                              const std::string& pem_certificate,

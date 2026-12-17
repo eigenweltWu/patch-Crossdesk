@@ -40,27 +40,17 @@ CustomPatchBridge::~CustomPatchBridge() {
   if (probe_workers_) probe_workers_->stop();
 }
 
-void CustomPatchBridge::Initialize(ConfigCenter& config) {
-  store_.SetStoragePath(
+void CustomPatchBridge::Initialize(const ConfigCenter& config) {
+  store_ = SelfHostedProfileStore(
       SelfHostedProfileStore::DefaultPathForConfig(config.GetConfigPath()));
   std::error_code ec;
-  const bool exists = std::filesystem::exists(store_.StoragePath(), ec) && !ec;
+  const bool exists = std::filesystem::exists(store_.StoragePath(), ec);
   storage_healthy_ = !ec && (!exists || store_.Load());
-  if (!storage_healthy_) {
-    // Preserve the unreadable file; never synthesize profiles over it.
-    last_signature_.clear();
-    return;
-  }
-  if (!exists || config.IsSelfHosted())
+  // The official server list owns endpoint changes. Never restore a deleted
+  // bookmark from a stale host field while the public server is selected.
+  if (storage_healthy_ && config.IsSelfHosted())
     store_.SyncWithConfiguredEndpoint(config.GetSignalServerHost(),
-                                      config.GetSignalServerPort(),
-                                      config.IsSelfHosted());
-  if (const auto* active = store_.ActiveProfile()) {
-    if (config.GetSignalServerHost().empty() ||
-        config.GetSignalServerPort() <= 0) {
-      config.SetServerEndpoint(active->host, active->port);
-    }
-  }
+                                      config.GetSignalServerPort(), true);
   last_signature_.clear();
 }
 
@@ -81,76 +71,44 @@ std::string CustomPatchBridge::FormatSharedSelfHostedId(
 void CustomPatchBridge::SyncWindowModels(
     const slint::ComponentHandle<ui::MainWindow>& main_window,
     const slint::ComponentHandle<ui::MainWindow>& wall_window,
-    const ConfigCenter& config, const char* raw_self_hosted_identity,
-    bool sync_settings_draft) {
-  const auto* active = store_.ActiveProfile();
-  const std::string active_id = active ? active->id : std::string{};
-  const std::string active_name = active ? active->DisplayName() : std::string{};
-  const std::string formatted_id =
-      FormatSharedSelfHostedId(raw_self_hosted_identity);
-  const bool show_notifications = !store_.MuteTransferNotifications();
-  const bool self_hosted = config.IsSelfHosted();
-
-  std::string signature = active_id + "|" + formatted_id + "|" +
-                          (self_hosted ? "1" : "0") + "|" +
-                          (show_notifications ? "1" : "0");
+    const ConfigCenter& config, const char* raw_self_hosted_identity) {
+  const auto active = config.ActiveServer();
+  const auto active_key = active.Key();
+  const auto formatted_id = FormatSharedSelfHostedId(raw_self_hosted_identity);
+  std::string signature = active_key + "|" + formatted_id;
   for (const auto& item : store_.Profiles()) {
     signature += "\n" + item.id + "\t" + item.name + "\t" + item.host + ":" +
                  std::to_string(item.port) + (item.ca_certificate.empty() ? "\t0" : "\t1") +
                  "\t" + item.ca_certificate_source;
   }
 
-  const bool signature_changed = signature != last_signature_;
-  if (!sync_settings_draft && !signature_changed) {
-    return;
-  }
+  if (signature == last_signature_) return;
   last_signature_ = std::move(signature);
 
-  if (signature_changed || model_->row_count() != int(store_.Profiles().size())) {
-    std::vector<ui::SelfHostedProfileEntry> rows;
-    rows.reserve(store_.Profiles().size());
-    for (const auto& item : store_.Profiles()) {
-      ui::SelfHostedProfileEntry entry{};
-      entry.id = ToShared(item.id);
-      entry.name = ToShared(item.DisplayName());
-      entry.host = ToShared(item.host);
-      entry.port = ToShared(std::to_string(item.port));
-      entry.endpoint = ToShared(item.EndpointText());
-      entry.active = (item.id == active_id);
-      entry.latency_status = ToShared("pending");
-      entry.certificate_status = ToShared(
-          item.ca_certificate.empty() ? "none" : "ready");
-      entry.certificate_source = ToShared(item.ca_certificate_source);
-      entry.latency_ms_value = 0;
-      rows.push_back(std::move(entry));
-    }
-    ui::UpdateModelRows(*model_, std::move(rows));
+  std::string active_name = active_key;
+  std::vector<ui::SelfHostedProfileEntry> rows;
+  rows.reserve(store_.Profiles().size());
+  for (const auto& item : store_.Profiles()) {
+    ui::SelfHostedProfileEntry entry{};
+    entry.id = ToShared(item.id);
+    entry.name = ToShared(item.DisplayName());
+    entry.host = ToShared(item.host);
+    entry.port = ToShared(std::to_string(item.port));
+    entry.endpoint = ToShared(item.EndpointText());
+    entry.active = !active.Public() && SignalServer{item.name, item.host, item.port}.Key() == active_key;
+    if (entry.active) active_name = item.DisplayName();
+    entry.latency_status = ToShared("pending");
+    entry.certificate_status = ToShared(item.ca_certificate.empty() ? "none" : "ready");
+    entry.certificate_source = ToShared(item.ca_certificate_source);
+    rows.push_back(std::move(entry));
   }
-  if (signature_changed) ProbeSavedEndpoints();
+  ui::UpdateModelRows(*model_, std::move(rows));
+  ProbeSavedEndpoints();
 
-  const auto shared_id = ToShared(formatted_id);
-  const auto active_label = ToShared(active_name);
-  const std::string endpoint_host =
-      active ? active->host : config.GetSignalServerHost();
-  const int endpoint_port =
-      active ? active->port : config.GetSignalServerPort();
-  const auto host_text = ToShared(endpoint_host);
-  const auto port_text = endpoint_port > 0
-                             ? ToShared(std::to_string(endpoint_port))
-                             : slint::SharedString{};
-
-  for (const auto* window_ptr : {&main_window, &wall_window}) {
-    if (!window_ptr) continue;
-    const auto& window = *window_ptr;
+  for (const auto& window : {main_window, wall_window}) {
     window->set_self_hosted_profiles(model_);
-    window->set_active_self_hosted_name(active_label);
-    window->set_shared_self_hosted_id(shared_id);
-    if (sync_settings_draft || !window->get_settings_open()) {
-      window->set_show_file_transfer_notification(show_notifications);
-      window->set_self_hosted_enabled(self_hosted);
-      window->set_server_host(host_text);
-      window->set_server_port(port_text);
-    }
+    window->set_active_self_hosted_name(ToShared(active_name));
+    window->set_shared_self_hosted_id(ToShared(formatted_id));
   }
 }
 
@@ -190,134 +148,65 @@ void CustomPatchBridge::ProbeSavedEndpoints() {
 slint::SharedString CustomPatchBridge::HandleProfileAction(
     ConfigCenter& config, int language_index, const std::string& op,
     const std::string& id, const std::string& name, const std::string& host,
-    const std::string& port, const ProfileActionHooks& hooks) {
-  if (!storage_healthy_) return ToShared(localization::self_hosted_save_failed[
-      localization::detail::ClampLanguageIndex(language_index)]);
-  const int lang =
-      localization::detail::ClampLanguageIndex(language_index);
-  const auto busy = [&]() {
-    return hooks.is_switching_busy && hooks.is_switching_busy();
-  };
-  const auto commit = [&]() -> slint::SharedString {
-    last_signature_.clear();
-    if (hooks.publish_and_apply && !hooks.publish_and_apply()) {
-      return ToShared(localization::self_hosted_save_failed[lang]);
-    }
-    if (hooks.sync_ui_draft) hooks.sync_ui_draft();
-    return {};
-  };
+    int port, std::optional<SignalServer>& switch_target) {
+  switch_target.reset();
+  const int lang = localization::detail::ClampLanguageIndex(language_index);
+  const auto failed = ToShared(localization::self_hosted_save_failed[lang]);
+  if (!storage_healthy_) return failed;
 
   if (op == "select-official") {
-    if (busy()) return ToShared(localization::console_settings_busy[lang]);
-    if (config.SetSelfHosted(false) != 0) {
-      return ToShared(localization::self_hosted_save_failed[lang]);
-    }
-    return commit();
-  }
-
-  if (op == "select") {
-    if (busy()) return ToShared(localization::console_settings_busy[lang]);
-    const auto* target = store_.FindProfile(id);
-    if (!target || !store_.SetActiveProfileId(id)) {
-      return ToShared(localization::self_hosted_save_failed[lang]);
-    }
-    if (config.SetServerEndpoint(target->host, target->port) != 0 ||
-        config.SetSelfHosted(true) != 0) {
-      return ToShared(localization::self_hosted_save_failed[lang]);
-    }
-    return commit();
-  }
-
-  if (op == "save" || op == "save-and-use") {
-    if ((op == "save-and-use" || (config.IsSelfHosted() && id == store_.ActiveProfileId())) && busy()) {
-      return ToShared(localization::console_settings_busy[lang]);
-    }
-    std::string saved_id;
-    const auto validation =
-        store_.UpsertProfile(id, name, host, port, &saved_id);
-    if (validation == SelfHostedProfileStore::ValidationResult::InvalidAddress) {
-      return ToShared(localization::self_hosted_address_invalid[lang]);
-    }
-    if (validation == SelfHostedProfileStore::ValidationResult::InvalidPort) {
-      return ToShared(localization::self_hosted_port_invalid[lang]);
-    }
-    if (validation != SelfHostedProfileStore::ValidationResult::Ok) {
-      return ToShared(localization::self_hosted_save_failed[lang]);
-    }
-
-    const auto* saved = store_.FindProfile(saved_id);
-    if (!saved) return ToShared(localization::self_hosted_save_failed[lang]);
-
-    if (op == "save-and-use") {
-      store_.SetActiveProfileId(saved_id);
-      if (config.SetServerEndpoint(saved->host, saved->port) != 0 ||
-          config.SetSelfHosted(true) != 0) {
-        return ToShared(localization::self_hosted_save_failed[lang]);
-      }
-      return commit();
-    }
-
-    const bool affects_active =
-        (store_.ActiveProfileId() == saved_id) ||
-        config.GetSignalServerHost().empty();
-    if (affects_active) {
-      if (config.IsSelfHosted() && busy() &&
-          (saved->host != config.GetSignalServerHost() ||
-           saved->port != config.GetSignalServerPort())) {
-        return ToShared(localization::console_settings_busy[lang]);
-      }
-      if (config.SetServerEndpoint(saved->host, saved->port) != 0) {
-        return ToShared(localization::self_hosted_save_failed[lang]);
-      }
-      if (config.IsSelfHosted()) {
-        return commit();
-      }
-    }
-    last_signature_.clear();
-    if (hooks.sync_ui_draft) hooks.sync_ui_draft();
-    if (hooks.publish_inventory && !hooks.publish_inventory())
-      return ToShared(localization::self_hosted_save_failed[lang]);
+    switch_target = SignalServer{};
     return {};
   }
-
-  if (op == "delete") {
-    const bool deleting_active =
-        config.IsSelfHosted() && (store_.ActiveProfileId() == id);
-    if (deleting_active && busy()) {
-      return ToShared(localization::console_settings_busy[lang]);
-    }
-    if (!store_.DeleteProfile(id)) {
-      return ToShared(localization::self_hosted_save_failed[lang]);
-    }
-    if (const auto* next = store_.ActiveProfile()) {
-      if (config.SetServerEndpoint(next->host, next->port) != 0) {
-        return ToShared(localization::self_hosted_save_failed[lang]);
-      }
-    } else if (config.IsSelfHosted()) {
-      if (config.SetSelfHosted(false) != 0) {
-        return ToShared(localization::self_hosted_save_failed[lang]);
-      }
-    }
-    if (deleting_active) {
-      return commit();
-    }
-    last_signature_.clear();
-    if (hooks.sync_ui_draft) hooks.sync_ui_draft();
-    if (hooks.publish_inventory && !hooks.publish_inventory())
-      return ToShared(localization::self_hosted_save_failed[lang]);
-    return {};
-  }
-
+  const auto* profile = store_.FindProfile(id);
+  if (!id.empty() && !profile) return failed;
   if (op == "clear-certificate") {
-    if (!store_.SetProfileCertificate(id, "")) {
-      return ToShared(localization::self_hosted_save_failed[lang]);
-    }
+    if (!store_.SetProfileCertificate(id, "")) return failed;
     last_signature_.clear();
-    if (hooks.sync_ui_draft) hooks.sync_ui_draft();
     return {};
   }
 
-  return {};
+  auto servers = config.SavedServers();
+  const auto current = config.ActiveServer().Key();
+  auto existing = servers.end();
+  if (profile) {
+    const auto key = SignalServer{profile->name, profile->host, profile->port}.Key();
+    existing = std::find_if(servers.begin(), servers.end(),
+                            [&](const auto& server) { return server.Key() == key; });
+    if (existing == servers.end()) return failed;
+  }
+  if (op == "select") {
+    if (!profile) return failed;
+    switch_target = *existing;
+    return {};
+  }
+  if (op == "delete") {
+    if (!profile || existing->Key() == current) return failed;
+    servers.erase(existing);
+  } else if (op == "save" || op == "save-and-use") {
+    const auto parsed = SignalServer::Parse(host, port, name);
+    if (!parsed)
+      return ToShared((port == 0 ? localization::self_hosted_port_invalid
+                                 : localization::self_hosted_address_invalid)[lang]);
+    const auto key = parsed->Key();
+    const auto duplicate = std::find_if(servers.begin(), servers.end(),
+                                       [&](const auto& server) { return server.Key() == key; });
+    if (duplicate != servers.end() && duplicate != existing)
+      return ToShared(SelectLocalized(lang, "此服务器已保存。", "此伺服器已儲存。",
+                                     "This server is already saved.", "Этот сервер уже сохранён."));
+    // Keep the previous destination and its certificate until a different
+    // server has authenticated successfully. A rename stays on the same ID.
+    if (existing == servers.end() || (existing->Key() == current && key != current))
+      servers.push_back(*parsed);
+    else
+      *existing = *parsed;
+    if (op == "save-and-use") switch_target = *parsed;
+  } else {
+    return failed;
+  }
+  if (!config.SaveServers(servers)) return failed;
+  Initialize(config);
+  return storage_healthy_ ? slint::SharedString{} : failed;
 }
 
 slint::SharedString CustomPatchBridge::SetProfileCertificate(
@@ -330,6 +219,7 @@ slint::SharedString CustomPatchBridge::SetProfileCertificate(
         "無法讀取或註冊憑證檔案."};
     return ToShared(kError[lang == 0 ? 0 : lang == 2 ? 2 : lang == 3 ? 3 : 1]);
   };
+  if (!storage_healthy_) return error();
   const auto file = PathFromUtf8(path);
   auto extension = file.extension().string();
   std::transform(extension.begin(), extension.end(), extension.begin(),
@@ -364,8 +254,8 @@ void CustomPatchBridge::ApplyClipboardNotificationStrings(
 bool CustomPatchBridge::SetMuteTransferNotifications(
     bool muted, const slint::ComponentHandle<ui::MainWindow>& main_window,
     const slint::ComponentHandle<ui::MainWindow>& wall_window) {
-  if (!store_.SetMuteTransferNotifications(muted)) return false;
-  last_signature_.clear();
+  if (muted == MuteTransferNotifications()) return true;
+  if (!storage_healthy_ || !store_.SetMuteTransferNotifications(muted)) return false;
   for (const auto* window_ptr : {&main_window, &wall_window}) {
     if (window_ptr) {
       (*window_ptr)->set_show_file_transfer_notification(!muted);

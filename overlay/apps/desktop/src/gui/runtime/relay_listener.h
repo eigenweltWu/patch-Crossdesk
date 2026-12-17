@@ -8,6 +8,7 @@
 
 #include <minirtc.h>
 
+#include "config_center/proxy_settings.h"
 #include "config_center/self_hosted_profiles.h"
 
 namespace crossdesk {
@@ -49,7 +50,7 @@ class RelayListenerRegistry {
   std::map<std::string, std::unique_ptr<Entry>> entries_;
   std::chrono::steady_clock::time_point next_reconcile_{};
   bool stopped_ = false;
-  std::string proxy_;
+  ProxySettings proxy_;
 };
 }  // namespace crossdesk
 

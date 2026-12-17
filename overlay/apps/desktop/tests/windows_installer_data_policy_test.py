@@ -22,7 +22,7 @@ class InstallerDataPolicyTest(unittest.TestCase):
         unregister = script.index('Function un.UnregisterInstalledService')
         self.assertLess(purge, delete)
         self.assertLess(delete, unregister)
-        self.assertIn('--service-uninstall-keep-preferences', script[unregister:])
+        self.assertIn('crossdesk_service.exe" --uninstall-keep-preferences', script[unregister:])
 
 
 if __name__ == "__main__":

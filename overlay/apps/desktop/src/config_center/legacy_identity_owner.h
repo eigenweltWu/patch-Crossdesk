@@ -32,7 +32,7 @@ inline std::optional<std::pair<std::string, int>> LegacySelfHostedOwner(
     if (!profile) throw std::runtime_error("Unknown profile in legacy-self-hosted-owner.txt");
     return std::make_pair(profile->host, profile->port);
   }
-  if (profiles.Profiles().size() == 1) {
+  if (config.HasLegacySpProfiles() && profiles.Profiles().size() == 1) {
     const auto& profile = profiles.Profiles().front();
     return std::make_pair(profile.host, profile.port);
   }

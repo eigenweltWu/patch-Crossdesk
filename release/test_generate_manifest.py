@@ -27,6 +27,7 @@ class ReleaseManifestTest(unittest.TestCase):
                                     signing_key=self.key, expected_public_key=self.public)
         self.assertEqual(manifest["downloads"].keys(), {"windows-x64"})
         item = manifest["downloads"]["windows-x64"]
+        self.assertEqual(json.loads(item["update"]["payload"])["package_version"], "1.7.12.10004")
         self.assertEqual(item["url"], "https://github.com/eigenweltWu/patch-Crossdesk/releases/download/sp-1.0.4/crossdesk-sp-windows-x64-1.0.4.exe")
         self.key.public_key().verify(bytes.fromhex(item["update"]["signature"]), item["update"]["payload"].encode())
         self.assertTrue((self.stage / "releases/1.0.4" / self.artifact.name).exists())

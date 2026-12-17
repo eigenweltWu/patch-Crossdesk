@@ -1,8 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { signalEndpoint } from "../dist/common.js";
 import { DeviceStore } from "../dist/store.js";
 import { Sessions } from "../dist/sessions.js";
 
@@ -24,6 +25,41 @@ async function fixture({ config = {}, desktop, ini } = {}) {
 test.afterEach(async () => {
   if (originalDesktop === undefined) delete process.env.CROSSDESK_DESKTOP_CONFIG_DIR;
   else process.env.CROSSDESK_DESKTOP_CONFIG_DIR = originalDesktop;
+});
+
+test("signaling routes preserve the WebSocket target and validate IPv6 and ports", () => {
+  assert.deepEqual(signalEndpoint("2001:db8::1", 9099), { server: "[2001:db8::1]", port: 9099 });
+  assert.deepEqual(signalEndpoint("wss://[2001:DB8::1]:443/Relay?Room=ID", 9099),
+    { server: "[2001:db8::1]/Relay?Room=ID", port: 443 });
+  assert.deepEqual(signalEndpoint("HTTPS://Relay.Example?Room=ID", 9443),
+    { server: "relay.example/?Room=ID", port: 9443 });
+  for (const value of ["[:::]", "[::1]:0", "[::1]:65536", "fe80::1%eth0", "ws://relay",
+      "wss://user@relay", "relay/#fragment", "relay\n", "relay/" + "A".repeat(250)]) {
+    assert.equal(signalEndpoint(value, 9099), undefined, value);
+  }
+});
+
+test("CA lookup uses the normalized host, effective port and exact target", async () => {
+  const { root, store } = await fixture({
+    desktop: {
+      active_profile_id: "private",
+      profiles: [
+        { id: "old-alias", host: "relay.example/Signal", port: 443, ca_certificate: "" },
+        { id: "private", host: "wss://Relay.Example:443/Signal", port: 9443, ca_certificate: "PRIVATE_CA" },
+        { id: "public", host: "api.crossdesk.cn", port: 9099, ca_certificate: "IGNORED_CA" },
+      ],
+    },
+    ini: "[Settings]\nenable_self_hosted=true\n",
+  });
+  try {
+    const routes = await store.routes();
+    assert.deepEqual(routes.defaults, { server: "relay.example/Signal", port: 443 });
+    assert.doesNotMatch(JSON.stringify(routes), /PRIVATE_CA|IGNORED_CA/);
+    assert.equal(await store.endpointCertificate("https://RELAY.example/Signal", 443), "PRIVATE_CA");
+    assert.equal(await store.endpointCertificate("relay.example/signal", 443), undefined);
+    assert.equal(await store.endpointCertificate("relay.example/Signal", 9443), undefined);
+    assert.equal(await store.endpointCertificate("wss://API.CROSSDESK.CN:9099/", 443), undefined);
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
 
 test("self-hosted routes use the active profile only when official mode is disabled", { concurrency: false }, async () => {

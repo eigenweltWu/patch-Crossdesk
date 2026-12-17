@@ -4,6 +4,7 @@
 #include <cstring>
 #include <utility>
 #include <vector>
+#include <web_clipboard_protocol.h>
 
 #include "common/scoped_device_identity.h"
 #include "config_center/config_center.h"
@@ -57,7 +58,8 @@ void RelayListenerRegistry::RetirePrimary(const std::string& host, int port) {
 }
 
 void RelayListenerRegistry::Reconcile() {
-  if (stopped_ || owner_.stopping_ || owner_.managed_host_frontend_) return;
+  if (stopped_ || owner_.stopping_ || owner_.managed_host_frontend_ ||
+      owner_.server_switching_) return;
   const auto now = std::chrono::steady_clock::now();
   if (now < next_reconcile_) return;
   next_reconcile_ = now + kReconcileInterval;
@@ -65,7 +67,7 @@ void RelayListenerRegistry::Reconcile() {
 }
 
 void RelayListenerRegistry::ReconcileNow() {
-  const auto proxy = owner_.config_center_->GetSignalingProxy();
+  const auto proxy = owner_.config_center_->GetProxySettings();
   const bool allowed = owner_.IdConnectionsAllowed() &&
                        owner_.config_center_->HasValidSignalingProxy() &&
                        !owner_.config_center_->IsIpDirectOnly();
@@ -75,6 +77,8 @@ void RelayListenerRegistry::ReconcileNow() {
     proxy_ = proxy;
     if (!allowed) return;
   }
+  // Wait for the primary peer to prepare the codec, SRTP and timing policy.
+  if (!owner_.params_.on_signal_exchange) return;
   std::map<std::string, SelfHostedProfile> desired;
   const auto official_key = EndpointKey(owner_.config_center_->GetDefaultServerHost(),
                                         owner_.config_center_->GetDefaultSignalServerPort());
@@ -116,7 +120,8 @@ void RelayListenerRegistry::ReconcileNow() {
       auto entry = std::make_unique<Entry>();
       entry->profile = profile;
       entry->canonical = endpoint == official_key ? "public" : endpoint;
-      entry->identity_namespace = endpoint == official_key ? std::string{} : endpoint;
+      entry->identity_namespace = endpoint == official_key ? std::string{}
+          : HistoryServerEndpoint(profile.host, profile.port);
       entry->route_prefix = "relay/" + entry->canonical + "/";
       found = entries_.emplace(endpoint, std::move(entry)).first;
     } else if (!(found->second->profile == profile)) {
@@ -154,6 +159,12 @@ void RelayListenerRegistry::Start(Entry& entry) {
     entry.retry_at = std::chrono::steady_clock::now() + kRetryDelay;
     return;
   }
+  if (entry.profile.host.size() >= sizeof(entry.params.signal_server_ip) ||
+      (!entry.identity_namespace.empty() && entry.identity.empty() &&
+       (!owner_.settings_.UnassignedIdentity().empty() || owner_.settings_.HasPendingPasswordChange()))) {
+    entry.retry_at = std::chrono::steady_clock::now() + kRetryDelay;
+    return;
+  }
   entry.events = std::make_shared<PeerEventHandler>(
       owner_, nullptr, entry.profile.host, entry.profile.port,
       entry.identity_namespace, entry.route_prefix);
@@ -172,19 +183,12 @@ void RelayListenerRegistry::Start(Entry& entry) {
   entry.params.on_connection_status = PeerEventHandler::OnConnectionStatus;
   entry.params.on_net_status_report = PeerEventHandler::OnNetStatusReport;
 
-  entry.peer = MiniRtcCreatePeerWithSignalingProxy(
+  entry.peer = owner_.config_center_->CreateIdPeer(
       &entry.params, owner_.dll_log_path_.c_str(), owner_.preferred_video_codec_,
-      owner_.config_center_->GetSignalingProxy().c_str());
+      !entry.identity_namespace.empty());
   if (!entry.peer) {
     entry.events->Deactivate();
     entry.events.reset();
-    entry.retry_at = std::chrono::steady_clock::now() + kRetryDelay;
-    return;
-  }
-  if (!entry.profile.ca_certificate.empty() &&
-      MiniRtcSetPeerSignalCertificate(entry.peer, entry.profile.ca_certificate.data(),
-                                     entry.profile.ca_certificate.size()) != 0) {
-    Stop(entry);
     entry.retry_at = std::chrono::steady_clock::now() + kRetryDelay;
     return;
   }
@@ -195,7 +199,8 @@ void RelayListenerRegistry::Start(Entry& entry) {
   }
   owner_.RegisterStreams(entry.peer,
                          std::max<size_t>(1, owner_.devices_.display_info_list().size()));
-  entry.events->SetDirectPeer(entry.peer);
+  MiniRtcAddDataStream(entry.peer, web_clipboard::kStream, true);
+  entry.events->BindPeer(entry.peer);
   entry.signal_retry_at = {};
   entry.events->SetDirectTransmissionId(entry.identity);
   {

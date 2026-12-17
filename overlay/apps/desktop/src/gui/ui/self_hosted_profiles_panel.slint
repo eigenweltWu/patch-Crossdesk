@@ -1,3 +1,4 @@
+import { UiTheme } from "ui_theme.slint";
 import { SettingsDialog, SettingsButton } from "settings_controls.slint";
 import { WorkbenchStyle } from "workbench_controls.slint";
 import { ScrollView } from "std-widgets.slint";
@@ -162,7 +163,7 @@ export component SelfHostedQuickMenu inherits FlatSurface {
             background: !root.can-switch ? transparent
                 : official-touch.pressed ? WorkbenchStyle.pressed-surface
                 : official-touch.has-hover ? WorkbenchStyle.hover-surface
-                : !root.self-hosted-enabled ? #eef5fd : transparent;
+                : !root.self-hosted-enabled ? UiTheme.accent-fill(#eef5fd) : transparent;
             HorizontalLayout {
                 padding-left: 10px;
                 padding-right: 10px;
@@ -193,49 +194,60 @@ export component SelfHostedQuickMenu inherits FlatSurface {
             }
         }
 
-        for profile in root.profiles: Rectangle {
-            height: 36px;
-            border-radius: UiRadius.control;
-            background: !root.can-switch ? transparent
-                : row-touch.pressed ? WorkbenchStyle.pressed-surface
-                : row-touch.has-hover ? WorkbenchStyle.hover-surface
-                : (root.self-hosted-enabled && profile.active) ? #eef5fd : transparent;
-            HorizontalLayout {
-                padding-left: 10px;
-                padding-right: 10px;
-                spacing: 8px;
-                Text {
-                    width: 14px;
-                    text: (root.self-hosted-enabled && profile.active) ? FontAwesomeIcons.check : "";
-                    font-family: "Font Awesome 6 Free";
-                    font-weight: 900;
-                    font-size: 11px;
-                    color: WorkbenchStyle.accent;
-                    vertical-alignment: center;
-                }
-                VerticalLayout {
-                    horizontal-stretch: 1;
-                    alignment: center;
-                    spacing: 1px;
-                    Text {
-                        text: profile.name;
-                        font-size: 12px;
-                        font-weight: (root.self-hosted-enabled && profile.active) ? 600 : 400;
-                        color: !root.can-switch ? WorkbenchStyle.muted : WorkbenchStyle.text;
-                        overflow: elide;
+        if root.profiles.length > 0: ScrollView {
+            height: min(300px, menu-profiles.preferred-height);
+            horizontal-scrollbar-policy: always-off;
+            content-width: self.visible-width;
+            content-height: menu-profiles.preferred-height;
+            menu-profiles := VerticalLayout {
+                width: parent.visible-width;
+                height: self.preferred-height;
+                spacing: 2px;
+                for profile in root.profiles: Rectangle {
+                    height: 36px;
+                    border-radius: UiRadius.control;
+                    background: !root.can-switch ? transparent
+                        : row-touch.pressed ? WorkbenchStyle.pressed-surface
+                        : row-touch.has-hover ? WorkbenchStyle.hover-surface
+                        : (root.self-hosted-enabled && profile.active) ? UiTheme.accent-fill(#eef5fd) : transparent;
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 8px;
+                        Text {
+                            width: 14px;
+                            text: (root.self-hosted-enabled && profile.active) ? FontAwesomeIcons.check : "";
+                            font-family: "Font Awesome 6 Free";
+                            font-weight: 900;
+                            font-size: 11px;
+                            color: WorkbenchStyle.accent;
+                            vertical-alignment: center;
+                        }
+                        VerticalLayout {
+                            horizontal-stretch: 1;
+                            alignment: center;
+                            spacing: 1px;
+                            Text {
+                                text: profile.name;
+                                font-size: 12px;
+                                font-weight: (root.self-hosted-enabled && profile.active) ? 600 : 400;
+                                color: !root.can-switch ? WorkbenchStyle.muted : WorkbenchStyle.text;
+                                overflow: elide;
+                            }
+                            if profile.endpoint != profile.name: Text {
+                                text: profile.endpoint;
+                                font-size: 10px;
+                                color: WorkbenchStyle.muted;
+                                overflow: elide;
+                            }
+                        }
                     }
-                    if profile.endpoint != profile.name: Text {
-                        text: profile.endpoint;
-                        font-size: 10px;
-                        color: WorkbenchStyle.muted;
-                        overflow: elide;
+                    row-touch := TouchArea {
+                        enabled: root.can-switch;
+                        mouse-cursor: pointer;
+                        clicked => { root.select-profile(profile.id); }
                     }
                 }
-            }
-            row-touch := TouchArea {
-                enabled: root.can-switch;
-                mouse-cursor: pointer;
-                clicked => { root.select-profile(profile.id); }
             }
         }
 
@@ -312,6 +324,14 @@ export component SelfHostedProfilesDialog inherits Rectangle {
     callback refresh-probes();
     callback close();
 
+    // A deleted profile ID can be reassigned. Discard any password displayed
+    // for the old endpoint before changing the list or selecting a new route.
+    function change-profile(op: string, id: string, name: string, host: string, port: string) -> string {
+        root.credentials-id = "";
+        root.credentials-text = "";
+        return root.profile-action(op, id, name, host, port);
+    }
+
     public function begin-add() {
         root.editing-id = "";
         root.draft-name = "";
@@ -325,7 +345,7 @@ export component SelfHostedProfilesDialog inherits Rectangle {
         root.editor-open = true;
     }
 
-    background: #15223835;
+    background: UiTheme.scrim(#15223835);
     TouchArea { }
     forward-focus: focus-scope;
     focus-scope := FocusScope {
@@ -378,8 +398,8 @@ export component SelfHostedProfilesDialog inherits Rectangle {
             y: dialog.content-top;
             width: parent.width - 48px;
             height: parent.height - self.y - 20px;
-            viewport-width: self.visible-width;
-            viewport-height: content.preferred-height;
+            content-width: self.visible-width;
+            content-height: content.preferred-height;
 
             content := VerticalLayout {
                 width: parent.visible-width - dialog.scrollbar-gutter;
@@ -387,7 +407,7 @@ export component SelfHostedProfilesDialog inherits Rectangle {
                 spacing: 10px;
 
                 Rectangle {
-                    background: #eef4ff;
+                    background: UiTheme.accent-fill(#eef4ff);
                     border-radius: UiRadius.control;
                     height: hint-layout.preferred-height;
                     hint-layout := HorizontalLayout {
@@ -399,7 +419,7 @@ export component SelfHostedProfilesDialog inherits Rectangle {
                             min-width: 0px;
                             text: CustomPatchStrings.shared-identity-hint(root.shared-self-hosted-id);
                             font-size: 11px;
-                            color: #285192;
+                            color: UiTheme.accent-text(#285192);
                             vertical-alignment: center;
                             wrap: word-wrap;
                         }
@@ -416,7 +436,7 @@ export component SelfHostedProfilesDialog inherits Rectangle {
                 // Official server row
                 FlatSurface {
                     height: official-layout.preferred-height;
-                    background: white;
+                    background: UiTheme.surface;
                     outline-color: !root.self-hosted-enabled ? WorkbenchStyle.accent : UiSurface.edge;
                     border-radius: UiRadius.control;
                     official-layout := VerticalLayout {
@@ -449,7 +469,7 @@ export component SelfHostedProfilesDialog inherits Rectangle {
                             height: 22px;
                             y: (parent.height - self.height) / 2;
                             border-radius: 11px;
-                            background: #e6f6ee;
+                            background: UiTheme.success-fill(#e6f6ee);
                             official-active-label := Text {
                                 text: CustomPatchStrings.active-badge();
                                 font-size: 11px;
@@ -467,7 +487,7 @@ export component SelfHostedProfilesDialog inherits Rectangle {
                             text: CustomPatchStrings.use-now();
                             enabled: root.editable;
                             clicked => {
-                                root.error = root.profile-action("select-official", "", "", "", "");
+                                root.error = root.change-profile("select-official", "", "", "", "");
                             }
                         }
                         SettingsButton {
@@ -492,7 +512,7 @@ export component SelfHostedProfilesDialog inherits Rectangle {
 
                 if root.credentials-id == "official": FlatSurface {
                     height: official-credentials-layout.preferred-height;
-                    background: #f7f9fd;
+                    background: UiTheme.neutral-fill(#f7f9fd);
                     outline-color: UiSurface.edge;
                     border-radius: UiRadius.control;
                     official-credentials-layout := VerticalLayout {
@@ -517,8 +537,8 @@ export component SelfHostedProfilesDialog inherits Rectangle {
                     spacing: 6px;
                     FlatSurface {
                         height: profile-layout.preferred-height;
-                        background: root.self-hosted-enabled && entry.active ? #f7faff : white;
-                        outline-color: root.self-hosted-enabled && entry.active ? #a5c3f4 : UiSurface.edge;
+                        background: root.self-hosted-enabled && entry.active ? UiTheme.accent-fill(#f7faff) : UiTheme.surface;
+                        outline-color: root.self-hosted-enabled && entry.active ? UiTheme.accent-text(#a5c3f4) : UiSurface.edge;
                         border-radius: UiRadius.control;
                         profile-layout := VerticalLayout {
                             padding-left: 12px;
@@ -554,13 +574,13 @@ export component SelfHostedProfilesDialog inherits Rectangle {
                                         private property <bool> pending: entry.latency-status == "pending";
                                         private property <bool> high: entry.latency-status == "failed" || entry.latency-ms-value >= 250;
                                         private property <bool> medium: entry.latency-ms-value >= 100;
-                                        private property <color> ink: self.pending ? #596779 : self.high ? #a52a2b : self.medium ? #795300 : #136043;
+                                        private property <color> ink: self.pending ? UiTheme.secondary-text(#596779) : self.high ? UiTheme.error-text(#a52a2b) : self.medium ? UiTheme.warning-text(#795300) : UiTheme.success-text(#136043);
                                         x: name-label.width + 8px;
                                         y: (parent.height - self.height) / 2;
                                         width: latency-content.preferred-width;
                                         height: 19px;
                                         border-radius: 5px;
-                                        background: self.pending ? #edf0f3 : self.high ? #fce9e7 : self.medium ? #fff1c7 : #def4e8;
+                                        background: self.pending ? UiTheme.neutral-fill(#edf0f3) : self.high ? UiTheme.error-fill(#fce9e7) : self.medium ? UiTheme.warning-fill(#fff1c7) : UiTheme.success-fill(#def4e8);
                                         accessible-role: text;
                                         accessible-label: latency-reading.text;
                                         latency-content := HorizontalLayout {
@@ -617,7 +637,7 @@ export component SelfHostedProfilesDialog inherits Rectangle {
                                     text: CustomPatchStrings.use-now();
                                     text-size: 11px;
                                     enabled: root.editable;
-                                    clicked => { root.error = root.profile-action("select", entry.id, "", "", ""); }
+                                    clicked => { root.error = root.change-profile("select", entry.id, "", "", ""); }
                                 }
                             }
                             SettingsButton {
@@ -679,7 +699,7 @@ export component SelfHostedProfilesDialog inherits Rectangle {
 
                     if root.credentials-id == entry.id: FlatSurface {
                         height: credentials-layout.preferred-height;
-                        background: #f7f9fd;
+                        background: UiTheme.neutral-fill(#f7f9fd);
                         outline-color: UiSurface.edge;
                         border-radius: UiRadius.control;
                         credentials-layout := VerticalLayout {
@@ -695,7 +715,7 @@ export component SelfHostedProfilesDialog inherits Rectangle {
 
                     if root.certificate-id == entry.id: FlatSurface {
                         height: certificate-layout.preferred-height;
-                        background: #f7f9fd;
+                        background: UiTheme.neutral-fill(#f7f9fd);
                         outline-color: UiSurface.edge;
                         border-radius: UiRadius.control;
                         certificate-layout := VerticalLayout {
@@ -742,7 +762,7 @@ export component SelfHostedProfilesDialog inherits Rectangle {
                                     destructive: true;
                                     text: CustomPatchStrings.certificate-remove();
                                     enabled: root.editable;
-                                    clicked => { root.error = root.profile-action("clear-certificate", entry.id, "", "", ""); }
+                                    clicked => { root.error = root.change-profile("clear-certificate", entry.id, "", "", ""); }
                                 }
                             }
                         }
@@ -750,8 +770,8 @@ export component SelfHostedProfilesDialog inherits Rectangle {
 
                     if root.delete-id == entry.id: FlatSurface {
                         height: delete-layout.preferred-height;
-                        background: #fff7f5;
-                        outline-color: #e2b6af;
+                        background: UiTheme.error-fill(#fff7f5);
+                        outline-color: UiTheme.error-text(#e2b6af);
                         border-radius: UiRadius.control;
                         delete-layout := VerticalLayout {
                             padding: 10px;
@@ -760,19 +780,19 @@ export component SelfHostedProfilesDialog inherits Rectangle {
                                 text: CustomPatchStrings.delete-confirm() + " " + entry.name;
                                 font-size: 12px;
                                 font-weight: 600;
-                                color: #8f2d24;
+                                color: UiTheme.error-text(#8f2d24);
                                 overflow: elide;
                             }
-                            Text { text: CustomPatchStrings.delete-warning(); font-size: 10px; color: #8f2d24; }
+                            Text { text: CustomPatchStrings.delete-warning(); font-size: 10px; color: UiTheme.error-text(#8f2d24); }
                             HorizontalLayout {
                                 spacing: 8px;
                                 alignment: end;
                                 SettingsButton { width: max(58px, self.label-width); height: 26px; text-size: 10px; text: CustomPatchStrings.cancel-delete(); clicked => { root.delete-id = ""; } }
                                 SettingsButton {
                                     width: max(70px, self.label-width); height: 26px; text-size: 10px; destructive: true;
-                                    text: CustomPatchStrings.confirm-delete(); enabled: root.editable;
+                                    text: CustomPatchStrings.confirm-delete(); enabled: root.editable && !entry.active;
                                     clicked => {
-                                        root.error = root.profile-action("delete", entry.id, "", "", "");
+                                        root.error = root.change-profile("delete", entry.id, "", "", "");
                                         root.delete-id = "";
                                         if root.editing-id == entry.id { root.editing-id = ""; root.editor-open = root.profiles.length == 0; }
                                     }
@@ -784,7 +804,7 @@ export component SelfHostedProfilesDialog inherits Rectangle {
 
                 if root.editor-open || root.profiles.length == 0: FlatSurface {
                     height: editor-layout.preferred-height;
-                    background: white;
+                    background: UiTheme.surface;
                     outline-color: UiSurface.edge;
                     border-radius: UiRadius.control;
                     editor-layout := VerticalLayout {
@@ -801,11 +821,11 @@ export component SelfHostedProfilesDialog inherits Rectangle {
                         Text {
                             text: CustomPatchStrings.profile-name-label();
                             font-size: 12px;
-                            color: #34445a;
+                            color: UiTheme.primary-text(#34445a);
                         }
                         RoundedLineEdit {
                             height: 30px;
-                            surrounding-background: white;
+                            surrounding-background: UiTheme.surface;
                             normal-outline-color: UiSurface.edge;
                             enabled: root.editable;
                             placeholder-text: CustomPatchStrings.profile-name-placeholder();
@@ -814,11 +834,11 @@ export component SelfHostedProfilesDialog inherits Rectangle {
                         Text {
                             text: root.server-host-label;
                             font-size: 12px;
-                            color: #34445a;
+                            color: UiTheme.primary-text(#34445a);
                         }
                         RoundedLineEdit {
                             height: 30px;
-                            surrounding-background: white;
+                            surrounding-background: UiTheme.surface;
                             normal-outline-color: UiSurface.edge;
                             enabled: root.editable;
                             placeholder-text: "example.com / 192.168.1.10";
@@ -827,11 +847,11 @@ export component SelfHostedProfilesDialog inherits Rectangle {
                         Text {
                             text: root.server-port-label;
                             font-size: 12px;
-                            color: #34445a;
+                            color: UiTheme.primary-text(#34445a);
                         }
                         RoundedLineEdit {
                             height: 30px;
-                            surrounding-background: white;
+                            surrounding-background: UiTheme.surface;
                             normal-outline-color: UiSurface.edge;
                             enabled: root.editable;
                             input-type: InputType.number;
@@ -840,7 +860,7 @@ export component SelfHostedProfilesDialog inherits Rectangle {
                         if root.error != "": Text {
                             text: root.error;
                             font-size: 11px;
-                            color: #c53e3e;
+                            color: UiTheme.error-text(#c53e3e);
                             wrap: word-wrap;
                         }
                         HorizontalLayout {
@@ -862,7 +882,7 @@ export component SelfHostedProfilesDialog inherits Rectangle {
                                 text: CustomPatchStrings.save-only();
                                 enabled: root.editable;
                                 clicked => {
-                                    let err = root.profile-action("save", root.editing-id, root.draft-name, root.draft-host, root.draft-port);
+                                    let err = root.change-profile("save", root.editing-id, root.draft-name, root.draft-host, root.draft-port);
                                     root.error = err;
                                     if err == "" {
                                         root.editor-open = false;
@@ -877,7 +897,7 @@ export component SelfHostedProfilesDialog inherits Rectangle {
                                 text: CustomPatchStrings.save-and-switch();
                                 enabled: root.editable;
                                 clicked => {
-                                    let err = root.profile-action("save-and-use", root.editing-id, root.draft-name, root.draft-host, root.draft-port);
+                                    let err = root.change-profile("save-and-use", root.editing-id, root.draft-name, root.draft-host, root.draft-port);
                                     root.error = err;
                                     if err == "" {
                                         root.editor-open = false;
@@ -892,7 +912,7 @@ export component SelfHostedProfilesDialog inherits Rectangle {
                 if !root.editor-open && root.error != "": Text {
                     text: root.error;
                     font-size: 11px;
-                    color: #c53e3e;
+                    color: UiTheme.error-text(#c53e3e);
                     wrap: word-wrap;
                 }
             }

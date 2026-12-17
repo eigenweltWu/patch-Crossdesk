@@ -19,6 +19,7 @@ FULL = BUNDLE / "crossdesk-multi-selfhosted-and-transfer-close.patch"
 HOOKS = BUNDLE / "hooks.patch"
 LEGACY = BUNDLE / "legacy/unversioned.patch"
 PREDECESSORS = (
+    BUNDLE / "legacy/sp-1.0.5.patch",
     BUNDLE / "legacy/sp-1.0.4.patch",
     BUNDLE / "legacy/sp-1.0.3.patch",
     BUNDLE / "legacy/sp-1.0.2.patch",
@@ -49,7 +50,13 @@ def read_version(header):
                       header.read_text(encoding="utf-8"), re.MULTILINE)
     if not match:
         raise ValueError(f"Invalid SP version in {header}")
-    return match.group(1)
+    version = match.group(1)
+    major, minor, patch = map(int, version.split("."))
+    revision = major * 10000 + minor * 100 + patch
+    if max(major, minor, patch) > 99 or revision > 65535 or (
+            f'#define CROSSDESK_SP_PACKAGE_REVISION "{revision}"' not in header.read_text(encoding="utf-8")):
+        raise ValueError("SP version and package revision disagree")
+    return version
 
 
 def patch_paths(repo, patch):
@@ -136,9 +143,18 @@ def run(repo, check, revert):
     manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
     if manifest["sp_version"] != read_version(OVERLAY / VERSION_HEADER):
         raise ValueError("SP manifest and compiled version disagree")
-    steps = [plan(repo, FULL.read_bytes(), revert, LEGACY.read_bytes(),
-                  tuple(path.read_bytes() for path in PREDECESSORS if path.exists())),
-             plan(repo / RTC, (OVERLAY / RTC_PATCH).read_bytes(), revert)]
+    # Use the installed MiniRTC patch only after verifying its enclosing diff.
+    prior = next((path.read_bytes() for path in (*PREDECESSORS, LEGACY)
+                  if (repo / RTC_PATCH).is_file() and path.exists()
+                  and can_apply(repo, path.read_bytes(), True)), None)
+    if prior:
+        if not revert:
+            raise ValueError("Older SP source tree detected. Use --revert before switching "
+                             "to the pinned CrossDesk and MiniRTC commits, or use a clean checkout.")
+        steps = [(repo, prior, True), plan(repo / RTC, (repo / RTC_PATCH).read_bytes(), True)]
+    else:
+        steps = [plan(repo, FULL.read_bytes(), revert),
+                 plan(repo / RTC, (OVERLAY / RTC_PATCH).read_bytes(), revert)]
     changes = [step for step in steps if step[1]]
     verb = "revert" if revert else "apply"
     if check:
@@ -176,7 +192,10 @@ def export(repo):
         shutil.copyfile(repo / rel, OVERLAY / rel)
     HOOKS.write_bytes(hooks_diff)
     FULL.write_bytes(full_diff)
-    manifest = {"sp_version": version, "upstream_commit": oid(repo, "HEAD"),
+    tag = git(repo, "describe", "--tags", "--exact-match", "HEAD", check=False).stdout.decode().strip()
+    base = re.fullmatch(r"v(\d+\.\d+\.\d+)-\d{8}", tag)
+    manifest = {"sp_version": version, "upstream_version": base[1] if base else None,
+                "upstream_commit": oid(repo, "HEAD"),
                 "minirtc_commit": rtc_base}
     MANIFEST.write_bytes((json.dumps(manifest, indent=2) + "\n").encode())
     print(f"Exported SP {version} against {manifest['upstream_commit']}")

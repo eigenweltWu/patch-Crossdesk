@@ -104,7 +104,7 @@ def _version_order(value: str, patch: int = 0):
 
 
 def _verified_previous(downloads, stage: Path, version: str, base_url: str,
-                       public_key: Ed25519PublicKey):
+                       public_key: Ed25519PublicKey, package_version: str):
     retained = {}
     for platform, item in downloads.items():
         if platform not in PLATFORMS or not isinstance(item, dict):
@@ -123,7 +123,8 @@ def _verified_previous(downloads, stage: Path, version: str, base_url: str,
             payload_text = update["payload"]
             payload = json.loads(payload_text)
             if payload != {"schema": 1, "channel": "crossdesk-sp", "platform": platform,
-                           "version": version, "filename": filename, "url": expected_url,
+                           "version": version, "package_version": package_version,
+                           "filename": filename, "url": expected_url,
                            "sha256": digest, "size": path.stat().st_size}:
                 continue
             public_key.verify(bytes.fromhex(update["signature"]), payload_text.encode("utf-8"))
@@ -148,8 +149,18 @@ def _release_url(base_url: str, version: str, filename: str) -> str:
 def generate_release(artifacts, stage: Path, *, version: str, release_date: str,
                      patch: int = 0, signing_key: Ed25519PrivateKey,
                      expected_public_key: str, prior_stage: Path | None = None,
-                     base_url: str = BASE_URL):
+                     base_url: str = BASE_URL, upstream_version: str = "1.7.12"):
     version = _version(version)
+    if not re.fullmatch(r"\d{1,5}\.\d{1,5}\.\d{1,5}", upstream_version) or any(
+            int(n) > 65535 for n in upstream_version.split(".")):
+        raise ValueError("invalid upstream version")
+    if not re.fullmatch(r"\d{1,2}\.\d{1,2}\.\d{1,2}", version):
+        raise ValueError("SP version must use three base-100 components")
+    major, minor, patch_number = map(int, version.split("."))
+    number = major * 10000 + minor * 100 + patch_number
+    if number > 65535:
+        raise ValueError("SP version overflows package metadata")
+    package_version = f"{upstream_version}.{number}"
     _dt.date.fromisoformat(release_date)
     if type(patch) is not int or patch < 0:
         raise ValueError("patch must be a non-negative integer")
@@ -174,13 +185,14 @@ def generate_release(artifacts, stage: Path, *, version: str, release_date: str,
             raise ValueError(f"refusing to publish older SP {version} over {old_version}")
         if old_version == version:
             downloads.update(_verified_previous(old.get("downloads", {}), stage, version, base_url,
-                                               signing_key.public_key()))
+                                               signing_key.public_key(), package_version))
     for platform, source in supplied:
         destination = stage / "releases" / version / source.name
         _write(destination, source.read_bytes())
         item = _signed_download(platform, version, destination, base_url)
         payload = {"schema": 1, "channel": "crossdesk-sp", "platform": platform,
-                   "version": version, "filename": item["filename"], "url": item["url"],
+                   "version": version, "package_version": package_version,
+                   "filename": item["filename"], "url": item["url"],
                    "sha256": item["sha256"], "size": item["size"]}
         payload_text = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         item["update"] = {"payload": payload_text, "signature": signing_key.sign(payload_text.encode()).hex()}
@@ -202,6 +214,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--stage", type=Path, required=True)
     parser.add_argument("--version", required=True)
+    parser.add_argument("--upstream-version", required=True)
     parser.add_argument("--release-date", required=True)
     parser.add_argument("--artifact", type=Path, action="append", required=True)
     parser.add_argument("--expected-public-key", default=os.environ.get("CROSSDESK_SP_PUBLIC_KEY", ""))
@@ -224,7 +237,7 @@ def main(argv=None):
         key = load_signing_key(key_file=args.private_key_file, key_env=args.private_key_env)
     generate_release(args.artifact, args.stage, version=args.version, release_date=args.release_date,
                      patch=args.patch, signing_key=key, expected_public_key=args.expected_public_key,
-                     prior_stage=args.prior_stage)
+                     prior_stage=args.prior_stage, upstream_version=args.upstream_version)
 
 
 if __name__ == "__main__":
